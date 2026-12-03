@@ -1,0 +1,460 @@
+/*
+** vita_soundcache.cpp
+** [Vita] Decoded-sound cache on the memory card, filled in the background.
+** See vita_soundcache.h.
+**
+** This file is part of the Vita port of LZDoom and is distributed under the
+** same license as the rest of the program (GPLv3).
+*/
+
+#include <stdio.h>
+#include <string.h>
+#include <thread>
+#include <chrono>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <unordered_map>
+#include <unordered_set>
+#include <string>
+
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
+
+#include "vita_soundcache.h"
+#include "vita_system.h"
+
+#ifndef VITA_DATA_DIR
+#define VITA_DATA_DIR "ux0:data/lzdoom/"
+#endif
+
+// All sounds live in one file that only ever grows at the end. The first
+// version kept one file per sound (written as .tmp, then renamed), which
+// meant thousands of directory updates on the card in one folder; a game
+// closed or a Vita switched off in the middle of that could leave the
+// folder damaged. Now a record is written in one place, flushed to the card,
+// and only counts once its closing marker is there, so an interrupted write
+// is simply ignored (and overwritten) at the next start.
+static const char PackFile[] = VITA_DATA_DIR "cache/sounds.pak";
+static const uint32_t RecordMagic = 0x32505356;	// "VSP2"
+static const uint32_t CommitMagic = 0x454E4F44;	// "DONE"
+static const long long MaxPackSize = 768ll << 20;
+
+struct RecordHeader
+{
+	uint32_t magic;
+	uint32_t keyLo, keyHi;
+	uint32_t channels;		// 0: the sound could not be decoded (don't retry)
+	uint32_t bits;
+	uint32_t rate;
+	uint32_t loopStart;
+	uint32_t loopEnd;
+	uint32_t dataSize;
+	uint32_t checksum;		// of the data; checked when read
+};
+
+struct Entry
+{
+	RecordHeader h;
+	long long dataPos;
+};
+
+struct Job
+{
+	uint64_t key;
+	bool decode;					// true: decode `compressed`; false: write `pcm`
+	std::vector<uint8_t> compressed;
+	VitaPcm pcm;
+};
+
+bool VitaSndPrefetchEnabled = true;
+
+static VitaPcmDecoder Decoder;
+static std::mutex Lock;
+static std::condition_variable Wake;
+static std::deque<Job> Jobs;
+static std::unordered_map<uint64_t, Entry> OnCard;	// readable sounds
+static std::unordered_set<uint64_t> Failed;			// could not be decoded
+static std::unordered_set<uint64_t> Queued;			// waiting for the worker
+static long long AppendPos;		// where the next record goes
+static std::mutex WriteLock;	// guards AppendPos and the pack writes
+static bool Busy;
+static bool Quit;
+static std::thread Worker;
+static bool Started;
+
+bool VitaSndCache_IsCompressed(const uint8_t *data, int length)
+{
+	if (length < 4) return false;
+	if (!memcmp(data, "OggS", 4)) return true;						// Vorbis/Opus
+	if (!memcmp(data, "fLaC", 4)) return true;						// FLAC
+	if (!memcmp(data, "ID3", 3)) return true;						// MP3 with tag
+	if (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) return true;	// MP3 frame
+	return false;
+}
+
+static uint32_t Checksum(const uint8_t *data, size_t size)
+{
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < size; i++) { h ^= data[i]; h *= 16777619u; }
+	return h;
+}
+
+static bool ReadAll(SceUID fd, void *buf, unsigned size)
+{
+	return size == 0 || sceIoRead(fd, buf, size) == (int)size;
+}
+
+static bool WriteAll(SceUID fd, const void *buf, unsigned size)
+{
+	return size == 0 || sceIoWrite(fd, buf, size) == (int)size;
+}
+
+// Builds the index from the pack; stops at the first incomplete record.
+static void ScanPack()
+{
+	AppendPos = 0;
+	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
+	if (fd < 0) return;
+	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
+	long long pos = 0;
+	while (pos + (long long)sizeof(RecordHeader) + 4 <= end)
+	{
+		RecordHeader h;
+		uint32_t commit = 0;
+		if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos || !ReadAll(fd, &h, sizeof h) || h.magic != RecordMagic) break;
+		long long dataPos = pos + sizeof h;
+		long long next = dataPos + h.dataSize + 4;
+		if (next > end) break;
+		if (sceIoLseek(fd, dataPos + h.dataSize, SCE_SEEK_SET) != dataPos + h.dataSize || !ReadAll(fd, &commit, 4) || commit != CommitMagic) break;
+		uint64_t key = h.keyLo | ((uint64_t)h.keyHi << 32);
+		if (h.channels == 0) Failed.insert(key);
+		else if ((h.channels == 1 || h.channels == 2) && (h.bits == 8 || h.bits == 16) && h.rate > 0)
+			OnCard[key] = { h, dataPos };
+		pos = next;
+	}
+	sceIoClose(fd);
+	if (pos < end)
+		Vita_Log("Sound cache: ignoring %lld bytes of an interrupted write", end - pos);
+	AppendPos = pos;
+}
+
+// Appends one record. With `sync`, it is flushed to the card before this
+// returns; the cache builder flushes every few records instead (much faster),
+// and the checksum catches data that never made it to the card.
+static bool AppendRecord(uint64_t key, const VitaPcm *pcm, Entry &out, bool sync = true)
+{
+	std::lock_guard<std::mutex> wl(WriteLock);
+	if (AppendPos >= MaxPackSize) return false;
+	SceUID fd = sceIoOpen(PackFile, SCE_O_WRONLY | SCE_O_CREAT, 0666);
+	if (fd < 0) return false;
+	RecordHeader h = {};
+	h.magic = RecordMagic;
+	h.keyLo = (uint32_t)key;
+	h.keyHi = (uint32_t)(key >> 32);
+	if (pcm)
+	{
+		h.channels = pcm->channels;
+		h.bits = pcm->bits;
+		h.rate = pcm->rate;
+		h.loopStart = pcm->loopStart;
+		h.loopEnd = pcm->loopEnd;
+		h.dataSize = (uint32_t)pcm->data.size();
+		h.checksum = Checksum(pcm->data.data(), pcm->data.size());
+	}
+	bool ok = sceIoLseek(fd, AppendPos, SCE_SEEK_SET) == AppendPos &&
+		WriteAll(fd, &h, sizeof h) &&
+		(!pcm || WriteAll(fd, pcm->data.data(), (unsigned)pcm->data.size()));
+	if (ok) ok = WriteAll(fd, &CommitMagic, 4);
+	if (ok && sync) ok = sceIoSyncByFd(fd, 0) >= 0;
+	sceIoClose(fd);
+	if (!ok) return false;	// the next record overwrites what was written
+	out.h = h;
+	out.dataPos = AppendPos + sizeof h;
+	AppendPos += sizeof h + h.dataSize + 4;
+	return true;
+}
+
+static void WorkerMain()
+{
+	// Keep out of the main thread's way: another core, lower priority.
+	sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
+	sceKernelChangeThreadPriority(0, sceKernelGetThreadCurrentPriority() + 8);
+	for (;;)
+	{
+		Job job;
+		{
+			std::unique_lock<std::mutex> lock(Lock);
+			Wake.wait(lock, [] { return Quit || !Jobs.empty(); });
+			if (Quit) return;
+			job = std::move(Jobs.front());
+			Jobs.pop_front();
+			Busy = true;
+		}
+
+		VitaPcm decoded;
+		const VitaPcm *pcm = &job.pcm;
+		if (job.decode)
+		{
+			bool good = Decoder && Decoder(job.compressed.data(), (int)job.compressed.size(), decoded);
+			job.compressed.clear();
+			job.compressed.shrink_to_fit();
+			pcm = good ? &decoded : nullptr;	// remembered as failed
+		}
+
+		// Don't start a write once the game is quitting.
+		bool quitting;
+		{
+			std::lock_guard<std::mutex> lock(Lock);
+			quitting = Quit;
+		}
+		Entry entry;
+		bool ok = !quitting && AppendRecord(job.key, pcm, entry);
+
+		std::unique_lock<std::mutex> lock(Lock);
+		Queued.erase(job.key);
+		if (ok)
+		{
+			if (pcm) OnCard[job.key] = entry;
+			else Failed.insert(job.key);
+		}
+		// Rest between sounds: back-to-back decodes and card writes slowed the
+		// game down (the main thread reads lumps and textures from the same card).
+		Wake.wait_for(lock, std::chrono::milliseconds(300), [] { return Quit; });
+		Busy = false;
+		if (Quit) return;
+	}
+}
+
+void VitaSndCache_Init(VitaPcmDecoder decoder)
+{
+	if (Started) return;
+	Decoder = decoder;
+	sceIoMkdir(VITA_DATA_DIR "cache", 0777);
+	ScanPack();
+	Vita_Log("Sound cache: %d decoded sounds on the card (%d undecodable)", (int)OnCard.size(), (int)Failed.size());
+	Quit = false;
+	Worker = std::thread(WorkerMain);
+	Started = true;
+}
+
+void VitaSndCache_Shutdown()
+{
+	if (!Started) return;
+	{
+		std::lock_guard<std::mutex> lock(Lock);
+		Quit = true;
+		Jobs.clear();
+	}
+	Wake.notify_all();
+	// Waits for a write in progress to finish (a decode in progress is dropped).
+	Worker.join();
+	Started = false;
+}
+
+bool VitaSndCache_Has(uint64_t key)
+{
+	std::lock_guard<std::mutex> lock(Lock);
+	return OnCard.count(key) != 0;
+}
+
+bool VitaSndCache_Known(uint64_t key)
+{
+	std::lock_guard<std::mutex> lock(Lock);
+	return OnCard.count(key) != 0 || Failed.count(key) != 0 || Queued.count(key) != 0;
+}
+
+bool VitaSndCache_Idle()
+{
+	std::lock_guard<std::mutex> lock(Lock);
+	return Started && !Busy && Jobs.empty();
+}
+
+bool VitaSndCache_Read(uint64_t key, VitaPcm &out)
+{
+	Entry e;
+	{
+		std::lock_guard<std::mutex> lock(Lock);
+		auto it = OnCard.find(key);
+		if (it == OnCard.end()) return false;
+		e = it->second;
+	}
+	bool ok = false;
+	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
+	if (fd >= 0)
+	{
+		out.channels = e.h.channels;
+		out.bits = e.h.bits;
+		out.rate = e.h.rate;
+		out.loopStart = e.h.loopStart;
+		out.loopEnd = e.h.loopEnd;
+		out.data.resize(e.h.dataSize);
+		ok = sceIoLseek(fd, e.dataPos, SCE_SEEK_SET) == e.dataPos && ReadAll(fd, out.data.data(), e.h.dataSize) &&
+			Checksum(out.data.data(), out.data.size()) == e.h.checksum;
+		sceIoClose(fd);
+	}
+	if (!ok)
+	{
+		// Unreadable: decode it normally from now on.
+		out.data.clear();
+		std::lock_guard<std::mutex> lock(Lock);
+		OnCard.erase(key);
+		Failed.insert(key);
+	}
+	return ok;
+}
+
+static void Push(Job &&job)
+{
+	if (!Started) return;
+	{
+		std::lock_guard<std::mutex> lock(Lock);
+		if (Quit || OnCard.count(job.key) || Failed.count(job.key) || Queued.count(job.key)) return;
+		Queued.insert(job.key);
+		Jobs.push_back(std::move(job));
+	}
+	Wake.notify_one();
+}
+
+void VitaSndCache_Store(uint64_t key, VitaPcm &&pcm)
+{
+	Job job;
+	job.key = key;
+	job.decode = false;
+	job.pcm = std::move(pcm);
+	Push(std::move(job));
+}
+
+void VitaSndCache_Prefetch(uint64_t key, std::vector<uint8_t> &&compressed)
+{
+	Job job;
+	job.key = key;
+	job.decode = true;
+	job.compressed = std::move(compressed);
+	Push(std::move(job));
+}
+
+// ---------------------------------------------------------------------------
+// Building the whole cache at once (launcher: Settings > Build sound cache)
+// ---------------------------------------------------------------------------
+
+static std::deque<Job> BuildJobs;
+static std::condition_variable BuildWake, BuildRoom;
+static std::vector<std::thread> Builders;
+static bool BuildDone;
+static int BuildWritten, BuildFailed, BuildSinceSync;
+
+static void BuilderMain(int core)
+{
+	sceKernelChangeThreadCpuAffinityMask(0, core);
+	for (;;)
+	{
+		Job job;
+		{
+			std::unique_lock<std::mutex> lock(Lock);
+			BuildWake.wait(lock, [] { return BuildDone || !BuildJobs.empty(); });
+			if (BuildJobs.empty()) return;
+			job = std::move(BuildJobs.front());
+			BuildJobs.pop_front();
+		}
+		BuildRoom.notify_one();
+
+		VitaPcm pcm;
+		bool good = Decoder && Decoder(job.compressed.data(), (int)job.compressed.size(), pcm);
+		job.compressed.clear();
+		job.compressed.shrink_to_fit();
+		Entry entry;
+		bool ok = AppendRecord(job.key, good ? &pcm : nullptr, entry, false);
+
+		bool sync = false;
+		{
+			std::lock_guard<std::mutex> lock(Lock);
+			Queued.erase(job.key);
+			if (ok)
+			{
+				if (good) { OnCard[job.key] = entry; BuildWritten++; }
+				else { Failed.insert(job.key); BuildFailed++; }
+			}
+			if (++BuildSinceSync >= 32) { BuildSinceSync = 0; sync = true; }
+		}
+		if (sync) sceIoSync("ux0:", 0);
+	}
+}
+
+void VitaSndCache_BuildBegin()
+{
+	if (!Started) return;
+	std::lock_guard<std::mutex> lock(Lock);
+	BuildDone = false;
+	BuildWritten = BuildFailed = BuildSinceSync = 0;
+	// The main thread (core 0) reads the lumps; two cores decode.
+	Builders.emplace_back(BuilderMain, SCE_KERNEL_CPU_MASK_USER_1);
+	Builders.emplace_back(BuilderMain, SCE_KERNEL_CPU_MASK_USER_2);
+}
+
+bool VitaSndCache_BuildAdd(uint64_t key, std::vector<uint8_t> &&compressed)
+{
+	if (Builders.empty()) return false;
+	{
+		std::unique_lock<std::mutex> lock(Lock);
+		if (OnCard.count(key) || Failed.count(key) || Queued.count(key)) return false;
+		BuildRoom.wait(lock, [] { return BuildJobs.size() < 6; });
+		Queued.insert(key);
+		Job job;
+		job.key = key;
+		job.decode = true;
+		job.compressed = std::move(compressed);
+		BuildJobs.push_back(std::move(job));
+	}
+	BuildWake.notify_one();
+	return true;
+}
+
+void VitaSndCache_BuildProgress(int &written, int &failed)
+{
+	std::lock_guard<std::mutex> lock(Lock);
+	written = BuildWritten;
+	failed = BuildFailed;
+}
+
+void VitaSndCache_BuildEnd()
+{
+	{
+		std::lock_guard<std::mutex> lock(Lock);
+		BuildDone = true;
+	}
+	BuildWake.notify_all();
+	for (auto &t : Builders) t.join();
+	Builders.clear();
+	sceIoSync("ux0:", 0);
+}
+
+bool VitaSndCache_PeekStats(int &sounds, long long &bytes)
+{
+	sounds = 0;
+	bytes = 0;
+	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
+	if (fd < 0) return false;
+	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
+	long long pos = 0;
+	while (pos + (long long)sizeof(RecordHeader) + 4 <= end)
+	{
+		RecordHeader h;
+		if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos || !ReadAll(fd, &h, sizeof h) || h.magic != RecordMagic) break;
+		long long next = pos + sizeof h + h.dataSize + 4;
+		if (next > end) break;
+		if (h.channels != 0) sounds++;
+		pos = next;
+	}
+	sceIoClose(fd);
+	bytes = end;
+	return true;
+}
+
+bool VitaSndCache_DeleteAll()
+{
+	if (Started) return false;
+	return sceIoRemove(PackFile) >= 0;
+}

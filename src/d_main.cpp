@@ -1156,6 +1156,7 @@ void D_DoomLoop ()
 			VitaProfDraw.us += Vita_TimeUS() - vitaDraw;
 			Vita_FrameDone();
 			if (soundEngine) soundEngine->VitaPrefetchTick();
+			Vita_LumpPrefetchTick();
 			if (VitaTexMemoryLow)
 			{
 				// A texture did not fit in GPU memory: free all of them and
@@ -2944,6 +2945,7 @@ static int D_DoomMain_Internal (void)
 			// loaded now; decode all sounds and go back to the launcher
 			// without starting the graphics.
 			if (Args->CheckParm("-vitabuildcache")) Vita_BuildSoundCache();
+			Vita_LumpPrefetchInit();	// sprites read on another core
 #endif
 			V_Init2();
 			gl_PatchMenu();

@@ -131,6 +131,9 @@ void OpenGLFrameBuffer::InitializeState()
 		{
 			I_FatalError("Failed to load OpenGL functions.");
 		}
+#ifdef __vita__
+		Vita_HookGLProfiling();	// counts draw calls for "Log slow frames"
+#endif
 	}
 
 	gl_LoadExtensions();

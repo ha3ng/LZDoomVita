@@ -27,6 +27,12 @@
 **
 */
 
+#ifdef __vita__
+#include "vita/vita_system.h"
+#define VITA_PROF(c) VitaProfScope vitaProfScope(c)
+#else
+#define VITA_PROF(c)
+#endif
 #include "gl/system/gl_system.h"
 #include "r_sky.h"
 #include "r_utility.h"
@@ -725,6 +731,7 @@ void GLDrawList::DoDraw(int pass, int i, bool trans)
 		{
 			GLFlat * f=&flats[drawitems[i].index];
 			RenderFlat.Clock();
+			VITA_PROF(VitaProfDrawFlat);
 			f->Draw(pass, trans);
 			RenderFlat.Unclock();
 		}
@@ -734,6 +741,7 @@ void GLDrawList::DoDraw(int pass, int i, bool trans)
 		{
 			GLWall * w=&walls[drawitems[i].index];
 			RenderWall.Clock();
+			VITA_PROF(VitaProfDrawWall);
 			w->Draw(pass);
 			RenderWall.Unclock();
 		}
@@ -743,6 +751,7 @@ void GLDrawList::DoDraw(int pass, int i, bool trans)
 		{
 			GLSprite * s=&sprites[drawitems[i].index];
 			RenderSprite.Clock();
+			VITA_PROF(VitaProfDrawSprite);
 			s->Draw(pass);
 			RenderSprite.Unclock();
 		}
@@ -821,6 +830,7 @@ void GLDrawList::DrawSorted()
 
 	if (!sorted)
 	{
+		VITA_PROF(VitaProfTransSort);
 		GLRenderer->mVBO->Map();
 		MakeSortList();
 		sorted=DoSort(SortNodes[SortNodeStart]);

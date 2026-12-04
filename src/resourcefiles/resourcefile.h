@@ -69,6 +69,7 @@ struct FResourceLump
 	void LumpNameSetup(FString iname);
 	void CheckEmbedded();
 	virtual FCompressedBuffer GetRawData();
+	virtual struct FZipLump *VitaAsZip() { return nullptr; }	// [Vita] the build has no RTTI
 
 	void *CacheLump();
 	int ReleaseCache();

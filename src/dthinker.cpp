@@ -47,6 +47,10 @@
 #include "v_text.h"
 #include "g_levellocals.h"
 #include "a_dynlight.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#include <algorithm>
+#endif
 
 
 static int ThinkCount;
@@ -599,6 +603,44 @@ struct ProfileInfo
 
 TMap<FName, ProfileInfo> Profiles;
 
+#ifdef __vita__
+// [Vita] With "Log slow frames" on, every thinker is timed by class over a
+// whole frame (several tics); a slow frame then logs the classes that cost
+// the most, to show what in a mod eats the CPU.
+static double VitaEffectsMS = 0, VitaLightsMS = 0;
+static int VitaThinkCount = 0;
+int VitaActorsSpawned = 0;
+
+void Vita_ThinkerProfileFrame(bool report)
+{
+	if (report)
+	{
+		struct Item { const char *name; int calls; double ms; };
+		TArray<Item> items;
+		double total = 0;
+		auto it = TMap<FName, ProfileInfo>::Iterator(Profiles);
+		TMap<FName, ProfileInfo>::Pair *pair;
+		while (it.NextPair(pair))
+		{
+			double ms = pair->Value.timer.TimeMS();
+			total += ms;
+			items.Push({ pair->Key.GetChars(), pair->Value.numcalls, ms });
+		}
+		std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.ms > b.ms; });
+		FString line;
+		line.Format("  thinkers %.1f ms (%d ticks, %d actors spawned), effects loop %.1f ms, lights %.1f ms; top:",
+			total, VitaThinkCount, VitaActorsSpawned, VitaEffectsMS, VitaLightsMS);
+		for (unsigned i = 0; i < items.Size() && i < 10; i++)
+			line.AppendFormat("%s %s %.1f/%d", i ? "," : "", items[i].name, items[i].ms, items[i].calls);
+		Vita_Trace("%s", line.GetChars());
+	}
+	Profiles.Clear();
+	VitaEffectsMS = VitaLightsMS = 0;
+	VitaThinkCount = 0;
+	VitaActorsSpawned = 0;
+}
+#endif
+
 
 void DThinker::RunThinkers ()
 {
@@ -651,7 +693,11 @@ void DThinker::RunThinkers ()
 		}
 	};
 
-	if (!profilethinkers)
+	bool vitaProf = false;
+#ifdef __vita__
+	vitaProf = VitaProfEnabled && !profilethinkers;
+#endif
+	if (!profilethinkers && !vitaProf)
 	{
 		// Tick every thinker left from last time
 		for (i = STAT_FIRST_THINKING; i <= MAX_STATNUM; ++i)
@@ -682,7 +728,7 @@ void DThinker::RunThinkers ()
 	}
 	else
 	{
-		Profiles.Clear();
+		if (!vitaProf) Profiles.Clear();
 		// Tick every thinker left from last time
 		for (i = STAT_FIRST_THINKING; i <= MAX_STATNUM; ++i)
 		{
@@ -699,7 +745,15 @@ void DThinker::RunThinkers ()
 			}
 		} while (count != 0);
 
+#ifdef __vita__
+		unsigned long long vitaFx = Vita_TimeUS();
+#endif
 		recreateLights();
+#ifdef __vita__
+		VitaEffectsMS += (Vita_TimeUS() - vitaFx) / 1000.0;
+		VitaThinkCount += ThinkCount;
+		unsigned long long vitaLights = Vita_TimeUS();
+#endif
 		if (dolights)
 		{
 			// Also profile the internal dynamic lights, even though they are not implemented as thinkers.
@@ -714,6 +768,10 @@ void DThinker::RunThinkers ()
 			}
 			prof.timer.Unclock();
 		}
+#ifdef __vita__
+		VitaLightsMS += (Vita_TimeUS() - vitaLights) / 1000.0;
+		if (vitaProf) { ThinkCycles.Unclock(); return; }
+#endif
 
 
 		struct SortedProfileInfo

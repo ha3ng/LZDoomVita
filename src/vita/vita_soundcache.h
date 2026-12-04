@@ -44,6 +44,11 @@ bool VitaSndCache_Has(uint64_t key);
 bool VitaSndCache_Known(uint64_t key);
 // Reads a cached sound. False if it is missing or unreadable.
 bool VitaSndCache_Read(uint64_t key, VitaPcm &out);
+// Starts reading a cached sound on another thread; VitaSndCache_Read then
+// returns it without touching the card. ReadState: 0 = still reading,
+// 1 = read, 2 = failed (load it the usual way).
+void VitaSndCache_RequestRead(uint64_t key);
+int VitaSndCache_ReadState(uint64_t key);
 // Saves a sound the main thread just decoded (written by the worker).
 void VitaSndCache_Store(uint64_t key, VitaPcm &&pcm);
 // Decodes and saves a sound in the background.

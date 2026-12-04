@@ -710,6 +710,13 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 		}
 	}
 
+#ifdef __vita__
+	{
+		void Vita_MarkAllModelSkins(uint8_t *texhitlist, uint8_t *modellist);
+		if (vita_precache) Vita_MarkAllModelSkins(texhitlist, modellist);
+	}
+#endif
+
 	// mark all sprite textures belonging to the marked sprites.
 	for (int i = (int)(sprites.Size() - 1); i >= 0; i--)
 	{

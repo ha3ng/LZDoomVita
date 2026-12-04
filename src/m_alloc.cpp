@@ -46,6 +46,9 @@
 
 #include "i_system.h"
 #include "dobject.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#endif
 
 #ifndef _MSC_VER
 #define _NORMAL_BLOCK			0
@@ -67,7 +70,12 @@ void *M_Malloc(size_t size)
 	void *block = malloc(size);
 
 	if (block == NULL)
+	{
+#ifdef __vita__
+		Vita_LogMemory("malloc failed");	// shows whether the heap is full or in pieces
+#endif
 		I_FatalError("Could not malloc %zu bytes", size);
+	}
 
 	GC::AllocBytes += _msize(block);
 	return block;

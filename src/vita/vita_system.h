@@ -81,8 +81,33 @@ struct VitaProfCounter
 // Off unless the vita_hitchlog cvar is set: writing the log to the memory
 // card is slow enough to cause hitches of its own.
 extern bool VitaProfEnabled;
+extern VitaProfCounter VitaProfGLDraw, VitaProfGLBuffer, VitaProfIO;	// in vita_glprof.cpp
+extern unsigned long long VitaProfIOBytes;
+// Parts of the draw: the whole 3D view, BSP walk (making the draw lists),
+// sprite setup within it, opaque and translucent drawing, weapon and 2D.
+extern VitaProfCounter VitaProfView, VitaProfBSP, VitaProfSprites, VitaProfOpaque, VitaProfTransl, VitaProfEnd2D;
+extern int VitaProfTranslItems;
+// Translucent pass, split: sorting, and drawing walls, flats, sprites and models (all passes).
+extern VitaProfCounter VitaProfTransSort, VitaProfDrawWall, VitaProfDrawFlat, VitaProfDrawSprite, VitaProfDrawModel;
+void Vita_HookGLProfiling();
+void Vita_ProfSetMainThread();
 extern VitaProfCounter VitaProfTexture, VitaProfTexDecode, VitaProfSound, VitaProfTics, VitaProfDraw, VitaProfSwap;
 unsigned long long Vita_TimeUS();
+// vita_lumpprefetch.cpp: sprite lumps read on another core
+void Vita_LumpPrefetchInit();
+void Vita_LumpPrefetchShutdown();
+void Vita_LumpPrefetchTick();
+bool Vita_LumpReady(int lump, bool isNewTexture);
+void Vita_ThinkerProfileFrame(bool report);	// in dthinker.cpp
+extern int VitaActorsSpawned;
+unsigned long long Vita_TimeUS();
+struct VitaProfScope
+{
+	VitaProfCounter &c;
+	unsigned long long t;
+	VitaProfScope(VitaProfCounter &c) : c(c), t(VitaProfEnabled ? Vita_TimeUS() : 0) {}
+	~VitaProfScope() { if (t) { c.us += Vita_TimeUS() - t; c.count++; } }
+};
 void Vita_ProfItem(VitaProfCounter &c, unsigned long long startUS, const char *kind, const char *name);
 void Vita_FrameDone();
 // Duration of the last frame in microseconds (always measured).

@@ -82,6 +82,12 @@ public:
 	{
 		File = myfopen(filename, "rb");
 		if (File == nullptr) return false;
+#ifdef __vita__
+		// [Vita] newlib reads through a 1 KB buffer, so a 20 KB lump took
+		// 20 card reads, and each costs about half a millisecond on the
+		// Vita's memory card. 16 KB reads the usual lump in one or two.
+		setvbuf(File, nullptr, _IOFBF, 16 * 1024);
+#endif
 		FilePos = startpos;
 		StartPos = startpos;
 		Length = CalcFileLen();

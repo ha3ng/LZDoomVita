@@ -239,6 +239,7 @@ private:
 public:
 	// [Vita] Hands one not-yet-cached compressed sound to the cache worker.
 	void VitaPrefetchTick();
+	void VitaHeldSoundsTick();
 	// [Vita] Decodes every compressed sound of the loaded game into the cache.
 	// `progress` is called now and then with (done, total). Returns the
 	// number of sounds that were added.

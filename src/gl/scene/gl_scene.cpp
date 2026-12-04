@@ -58,6 +58,12 @@
 #include "gl/data/gl_vertexbuffer.h"
 #include "gl/dynlights/gl_dynlight.h"
 #include "gl/models/gl_models.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#define VITA_PROF(c) VitaProfScope vitaProfScope(c)
+#else
+#define VITA_PROF(c)
+#endif
 #include "gl/scene/gl_clipper.h"
 #include "gl/scene/gl_drawinfo.h"
 #include "gl/scene/gl_portal.h"
@@ -259,6 +265,7 @@ void GLSceneDrawer::SetupView(float vx, float vy, float vz, DAngle va, bool mirr
 
 void GLSceneDrawer::CreateScene()
 {
+	VITA_PROF(VitaProfBSP);
 	angle_t a1 = FrustumAngle();
 	InitClipper(r_viewpoint.Angles.Yaw.BAMs() + a1, r_viewpoint.Angles.Yaw.BAMs() - a1);
 
@@ -300,6 +307,7 @@ void GLSceneDrawer::CreateScene()
 
 void GLSceneDrawer::RenderScene(int recursion)
 {
+	VITA_PROF(VitaProfOpaque);
 	RenderAll.Clock();
 
 	glDepthMask(true);
@@ -441,6 +449,7 @@ void GLSceneDrawer::RenderScene(int recursion)
 
 void GLSceneDrawer::RenderTranslucent()
 {
+	VITA_PROF(VitaProfTransl);
 	RenderAll.Clock();
 
 	gl_RenderState.SetCameraPos(r_viewpoint.Pos.X, r_viewpoint.Pos.Y, r_viewpoint.Pos.Z);
@@ -452,6 +461,9 @@ void GLSceneDrawer::RenderTranslucent()
 	gl_RenderState.EnableBrightmap(true);
 	gl_drawinfo->drawlists[GLDL_TRANSLUCENTBORDER].Draw(GLPASS_TRANSLUCENT);
 	glDepthMask(false);
+#ifdef __vita__
+	VitaProfTranslItems += gl_drawinfo->drawlists[GLDL_TRANSLUCENT].Size();
+#endif
 	gl_drawinfo->drawlists[GLDL_TRANSLUCENT].DrawSorted();
 	gl_RenderState.EnableBrightmap(false);
 
@@ -665,6 +677,7 @@ void GLSceneDrawer::DrawBlend(sector_t * viewsector)
 
 void GLSceneDrawer::EndDrawScene(sector_t * viewsector)
 {
+	VITA_PROF(VitaProfEnd2D);
 	gl_RenderState.EnableFog(false);
 
 	// [BB] HUD models need to be rendered here. Make sure that
@@ -914,6 +927,7 @@ sector_t * GLSceneDrawer::RenderViewpoint (AActor * camera, GL_IRECT * bounds, f
 
 void FGLRenderer::RenderView (player_t* player)
 {
+	VITA_PROF(VitaProfView);
 	gl_ClearFakeFlat();
 
 	checkBenchActive();

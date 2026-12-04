@@ -240,6 +240,8 @@ void VitaSndCache_Init(VitaPcmDecoder decoder)
 	Started = true;
 }
 
+static void StopReader();
+
 void VitaSndCache_Shutdown()
 {
 	if (!Started) return;
@@ -251,6 +253,7 @@ void VitaSndCache_Shutdown()
 	Wake.notify_all();
 	// Waits for a write in progress to finish (a decode in progress is dropped).
 	Worker.join();
+	StopReader();
 	Started = false;
 }
 
@@ -272,7 +275,100 @@ bool VitaSndCache_Idle()
 	return Started && !Busy && Jobs.empty();
 }
 
+// --- Reads ahead of time ---------------------------------------------------
+// The first play of a cached sound used to read it on the main thread: 30-60 ms
+// for a few hundred KB from the card, in the middle of an explosion. The sound
+// engine now asks for it here, holds the sound back, and starts it a frame or
+// two later, when this thread has read it.
+
+static std::mutex ReadLock;
+static std::condition_variable ReadWake;
+static std::deque<uint64_t> ReadQueue;
+static std::unordered_map<uint64_t, VitaPcm> ReadDone;
+static std::unordered_set<uint64_t> ReadPending, ReadFailed;
+static std::thread Reader;
+static bool ReaderQuit;
+
+static bool ReadFromCard(uint64_t key, VitaPcm &out);
+
+static void ReaderMain()
+{
+	sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_1);
+	for (;;)
+	{
+		uint64_t key;
+		{
+			std::unique_lock<std::mutex> lock(ReadLock);
+			ReadWake.wait(lock, [] { return ReaderQuit || !ReadQueue.empty(); });
+			if (ReaderQuit) return;
+			key = ReadQueue.front();
+			ReadQueue.pop_front();
+		}
+		VitaPcm pcm;
+		bool ok = ReadFromCard(key, pcm);
+		std::lock_guard<std::mutex> lock(ReadLock);
+		ReadPending.erase(key);
+		if (ok) ReadDone[key] = std::move(pcm);
+		else ReadFailed.insert(key);
+	}
+}
+
+void VitaSndCache_RequestRead(uint64_t key)
+{
+	if (!Started) return;
+	{
+		std::lock_guard<std::mutex> lock(ReadLock);
+		if (ReadPending.count(key) || ReadDone.count(key) || ReadFailed.count(key)) return;
+		ReadPending.insert(key);
+		ReadQueue.push_back(key);
+		if (!Reader.joinable())
+		{
+			ReaderQuit = false;
+			Reader = std::thread(ReaderMain);
+		}
+	}
+	ReadWake.notify_one();
+}
+
+int VitaSndCache_ReadState(uint64_t key)
+{
+	std::lock_guard<std::mutex> lock(ReadLock);
+	if (ReadPending.count(key)) return 0;
+	if (ReadDone.count(key)) return 1;
+	ReadFailed.erase(key);	// reported once; the next load decodes it normally
+	return 2;
+}
+
+static void StopReader()
+{
+	{
+		std::lock_guard<std::mutex> lock(ReadLock);
+		ReaderQuit = true;
+		ReadQueue.clear();
+	}
+	ReadWake.notify_all();
+	if (Reader.joinable()) Reader.join();
+	ReadDone.clear();
+	ReadPending.clear();
+	ReadFailed.clear();
+}
+
 bool VitaSndCache_Read(uint64_t key, VitaPcm &out)
+{
+	{
+		std::lock_guard<std::mutex> lock(ReadLock);
+		auto it = ReadDone.find(key);
+		if (it != ReadDone.end())
+		{
+			out = std::move(it->second);	// read ahead: no card access now
+			ReadDone.erase(it);
+			return true;
+		}
+	}
+	return ReadFromCard(key, out);
+}
+
+static bool ReadFromCard(uint64_t key, VitaPcm &out)
 {
 	Entry e;
 	{

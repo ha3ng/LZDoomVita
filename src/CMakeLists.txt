@@ -521,7 +521,10 @@ elseif( VITA )
 		vita/vita_system.cpp
 		vita/vita_compat.c
 		vita/vita_launcher.cpp
-		vita/vita_soundcache.cpp )
+		vita/vita_soundcache.cpp
+		vita/vita_glprof.cpp
+		vita/vita_lumpprefetch.cpp
+		vita/vita_gyro.cpp )
 	set( SYSTEM_SOURCES_DIR posix posix/sdl vita )
 	set( SYSTEM_SOURCES ${PLAT_POSIX_SOURCES} ${PLAT_SDL_SOURCES} ${PLAT_VITA_SOURCES} )
 	set( OTHER_SYSTEM_SOURCES ${PLAT_WIN32_SOURCES} ${PLAT_OSX_SOURCES} ${PLAT_COCOA_SOURCES} ${PLAT_UNIX_SOURCES} )
@@ -1363,6 +1366,8 @@ if( VITA )
 	# pthread_cancel. Nothing else references it, so a static link leaves it
 	# out and std::thread throws "Enable multithreading to use std::thread".
 	set( CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-u,pthread_cancel" )
+	# [Vita] Times the main thread's memory card reads for "Log slow frames" (vita_glprof.cpp).
+	set( CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--wrap=sceIoRead" )
 
 	set( VITA_APP_NAME "LZDoom" )
 	set( VITA_TITLEID "LZDM00001" )

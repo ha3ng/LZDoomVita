@@ -576,11 +576,17 @@ void I_GetEvent ()
 	}
 }
 
+#ifdef __vita__
+void Vita_GyroTic();
+#endif
 void I_StartTic ()
 {
 	I_CheckGUICapture ();
 	I_CheckNativeMouse ();
 	I_GetEvent ();
+#ifdef __vita__
+	Vita_GyroTic();	// [Vita] gyro aiming
+#endif
 }
 
 void I_ProcessJoysticks ();

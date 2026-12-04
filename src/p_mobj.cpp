@@ -57,6 +57,9 @@
 */
 
 // HEADER FILES ------------------------------------------------------------
+#ifdef __vita__
+#include "vita/vita_system.h"
+#endif
 #include <float.h>
 #include "templates.h"
 #include "i_system.h"
@@ -4484,6 +4487,9 @@ AActor *AActor::StaticSpawn (PClassActor *type, const DVector3 &pos, replace_t a
 		Printf("Attempt to spawn an instance of abstract actor class %s\n", type->TypeName.GetChars());
 		return nullptr;
 	}
+#ifdef __vita__
+	VitaActorsSpawned++;
+#endif
 
 	if (allowreplacement)
 	{

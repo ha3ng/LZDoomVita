@@ -84,6 +84,14 @@ public:
 	unsigned int Bind(int texunit, int translation, bool needmipmap);
 	unsigned int CreateTexture(unsigned char * buffer, int w, int h, int texunit, bool mipmap, int translation, const FString &name);
 	unsigned int GetTextureHandle(int translation);
+#ifdef __vita__
+	bool VitaAnyUploaded() const
+	{
+		if (glDefTex.glTexID != 0) return true;
+		for (unsigned i = 0; i < glTex_Translated.Size(); i++) if (glTex_Translated[i].glTexID != 0) return true;
+		return false;
+	}
+#endif
 
 	void Clean(bool all);
 	void CleanUnused(SpriteHits &usedtranslations);

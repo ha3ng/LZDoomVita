@@ -24,6 +24,7 @@ struct FZipLump : public FResourceLump
 
 	virtual FileReader *GetReader();
 	virtual int FillCache();
+	FZipLump *VitaAsZip() override { return this; }
 
 private:
 	void SetLumpAddress();

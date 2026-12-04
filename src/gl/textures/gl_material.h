@@ -111,6 +111,9 @@ public:
 	
 	FMaterial(FTexture *tex, bool forceexpand);
 	~FMaterial();
+#ifdef __vita__
+	bool VitaSpriteReady();	// false: still being read from the card; leave it out this frame
+#endif
 	void Precache();
 	void PrecacheList(SpriteHits &translations);
 	bool isMasked() const

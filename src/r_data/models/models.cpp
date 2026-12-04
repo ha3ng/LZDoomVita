@@ -322,6 +322,35 @@ void FModel::DestroyVertexBuffer()
 }
 
 static TArray<FSpriteModelFrame> SpriteModelFrames;
+
+#ifdef __vita__
+// [Vita] Marks the skins of every model for the level precache, not only those
+// of actors already in the level: a model first drawn in a fight (a broken
+// window, a blood pool, a bullet hole) would otherwise read and upload its
+// skin on the spot. Brutal Doom has about 60 small skins.
+void Vita_MarkAllModelSkins(uint8_t *texhitlist, uint8_t *modellist)
+{
+	for (auto &smf : SpriteModelFrames)
+	{
+		for (int i = 0; i < MAX_MODELS_PER_FRAME; i++)
+		{
+			if (smf.skinIDs[i].isValid())
+			{
+				texhitlist[smf.skinIDs[i].GetIndex()] |= FTextureManager::HIT_Flat;
+			}
+			else if (smf.modelIDs[i] >= 0 && (unsigned)smf.modelIDs[i] < Models.Size())
+			{
+				Models[smf.modelIDs[i]]->PushSpriteMDLFrame(&smf, i);
+				Models[smf.modelIDs[i]]->AddSkins(texhitlist);
+			}
+			if (smf.modelIDs[i] >= 0 && (unsigned)smf.modelIDs[i] < Models.Size())
+			{
+				modellist[smf.modelIDs[i]] = 1;
+			}
+		}
+	}
+}
+#endif
 static TArray<int> SpriteModelHash;
 //TArray<FStateModelFrame> StateModelFrames;
 

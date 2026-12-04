@@ -50,6 +50,29 @@
 #include "vita/vita_system.h"
 #include "vita/vita_soundcache.h"
 #endif
+#ifdef __vita__
+#include "c_cvars.h"
+// [Vita] The first play of a cached sound is held back until another thread
+// has read it from the card (vita_soundcache.cpp), instead of stopping the
+// game for the read. It starts a frame or two late.
+CVAR(Bool, vita_asyncsounds, true, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
+
+struct VitaHeldSound
+{
+	uint64_t key;
+	int sound_id;			// resolved: no links left
+	bool positioned;		// played at pos, else unpositioned
+	FVector3 pos;
+	int channel;
+	EChanFlags flags;
+	float volume, attenuation, pitch, startTime;
+	FRolloffInfo rolloff;
+	bool hasRolloff;
+	unsigned long long since;
+};
+static TArray<VitaHeldSound> VitaHeldSounds;
+static const unsigned long long VitaHeldMaxUS = 400000;	// later than this it is not worth playing
+#endif
 
 
 enum
@@ -391,6 +414,9 @@ FSoundChan *SoundEngine::StartSound(int type, const void *source,
 
 	if (sound_id <= 0 || volume <= 0 || nosfx || nosound || blockNewSounds)
 		return NULL;
+#ifdef __vita__
+	const float vitaVolume = volume, vitaAttenuation = attenuation;
+#endif
 
 	// prevent crashes.
 	if (type == SOURCE_Unattached && pt == nullptr) type = SOURCE_None;
@@ -487,6 +513,35 @@ FSoundChan *SoundEngine::StartSound(int type, const void *source,
 		return NULL;
 	}
 
+#ifdef __vita__
+	// [Vita] Not loaded yet but on the card: read it in the background and
+	// start it when it is there (see VitaHeldSounds). Loops are loaded now.
+	if (vita_asyncsounds && !sfx->data.isValid() && sfx->lumpnum != sfx_empty && !(chanflags & CHANF_LOOP) &&
+		GSnd != nullptr && !GSnd->IsNull())
+	{
+		uint64_t key = VitaCacheKey(sfx->lumpnum);
+		if (key != 0 && VitaSndCache_Has(key))
+		{
+			VitaSndCache_RequestRead(key);
+			VitaHeldSound h;
+			h.key = key;
+			h.sound_id = int(sfx - &S_sfx[0]);
+			h.positioned = !(type == SOURCE_None || source == listener.ListenerObject);
+			h.pos = pos;
+			h.channel = channel;
+			h.flags = flags;
+			h.volume = vitaVolume;
+			h.attenuation = vitaAttenuation;
+			h.pitch = spitch;
+			h.startTime = startTime;
+			h.hasRolloff = forcedrolloff != nullptr && forcedrolloff->MinDistance != 0;
+			if (h.hasRolloff) h.rolloff = *forcedrolloff;
+			h.since = Vita_TimeUS();
+			VitaHeldSounds.Push(h);
+			return nullptr;
+		}
+	}
+#endif
 	// Make sure the sound is loaded.
 	sfx = LoadSound(sfx);
 
@@ -1804,8 +1859,33 @@ int SoundEngine::VitaBuildCache(void (*progress)(int done, int total))
 	return written;
 }
 
+// Starts the held-back sounds whose data has been read.
+void SoundEngine::VitaHeldSoundsTick()
+{
+	if (VitaHeldSounds.Size() == 0) return;
+	unsigned long long now = Vita_TimeUS();
+	TArray<VitaHeldSound> held = std::move(VitaHeldSounds);
+	VitaHeldSounds.Clear();
+	for (auto &h : held)
+	{
+		int state = VitaSndCache_ReadState(h.key);
+		if (state == 0 && now - h.since < 1000000)
+		{
+			VitaHeldSounds.Push(h);	// still being read
+			continue;
+		}
+		if ((unsigned)h.sound_id >= S_sfx.Size()) continue;
+		LoadSound(&S_sfx[h.sound_id]);	// takes the data read ahead (or decodes it, if that failed)
+		if (now - h.since > VitaHeldMaxUS) continue;
+		StartSound(h.positioned ? SOURCE_Unattached : SOURCE_None, nullptr, h.positioned ? &h.pos : nullptr,
+			h.channel, h.flags, FSoundID(h.sound_id), h.volume, h.attenuation, h.hasRolloff ? &h.rolloff : nullptr,
+			h.pitch, h.startTime);
+	}
+}
+
 void SoundEngine::VitaPrefetchTick()
 {
+	VitaHeldSoundsTick();
 	static unsigned cursor = 0;
 	static TArray<uint8_t> checked;		// 1 = nothing to do for this sfx
 

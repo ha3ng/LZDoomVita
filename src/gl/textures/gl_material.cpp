@@ -365,9 +365,14 @@ const FHardwareTexture *FGLTexture::Bind(int texunit, int clampmode, int transla
 #ifdef __vita__
 			{
 				// Unnamed textures (sprites from pk3 paths, canvases...) get a description.
-				FString vitaName = tex->Name;
+				FString vitaName = tex->Name.GetChars();	// a copy of its own: it is appended to
 				if (vitaName.IsEmpty()) vitaName.Format("<unnamed %dx%d%s%s>", w, h, tex->bWarped ? " warped" : "", tex->bHasCanvas ? " canvas" : "");
 				if (translation) vitaName.AppendFormat(" (translation %d)", translation);
+				{
+					int vlump = tex->GetSourceLump();
+					vitaName.AppendFormat(" [%dx%d, type %d, %s%s]", tex->GetWidth(), tex->GetHeight(), (int)tex->UseType,
+						vlump >= 0 ? Wads.GetLumpFullName(vlump) : "no lump", hirestexture ? ", hires" : "");
+				}
 				Vita_ProfItem(VitaProfTexture, vitaStart, "texture", vitaName.GetChars());
 			}
 #endif
@@ -792,6 +797,20 @@ void FMaterial::BindToFrameBuffer()
 // GL rendering. 
 //
 //==========================================================================
+
+#ifdef __vita__
+// [Vita] A sprite whose image has never been uploaded may need its lump read
+// from the memory card. vita_lumpprefetch.cpp reads it on another core;
+// until then the sprite is left out rather than stopping the game.
+bool FMaterial::VitaSpriteReady()
+{
+	FGLTexture *gt = mBaseLayer;
+	FTexture *src = gt->tex;
+	if (src->bHasCanvas || src->bWarped || gt->hirestexture != nullptr) return true;
+	if (gt->mHwTexture != nullptr && gt->mHwTexture->VitaAnyUploaded()) return true;
+	return Vita_LumpReady(src->GetSourceLump(), true);
+}
+#endif
 
 FMaterial * FMaterial::ValidateTexture(FTexture * tex, bool expand)
 {

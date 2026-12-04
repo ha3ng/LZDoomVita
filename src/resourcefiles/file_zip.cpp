@@ -455,6 +455,24 @@ int FZipLump::FillCache()
 
 	Owner->Reader.Seek(Position, FileReader::SeekSet);
 	Cache = new char[LumpSize];
+#ifdef __vita__
+	if (Method != METHOD_STORED && CompressedSize > 0)
+	{
+		// [Vita] Read the compressed data in one go and inflate it from
+		// memory: the decompressor would otherwise read the card 4 KB at a
+		// time, and every card read costs about half a millisecond.
+		TArray<char> packed(CompressedSize, true);
+		if (Owner->Reader.Read(packed.Data(), CompressedSize) == CompressedSize)
+		{
+			FileReader mr;
+			mr.OpenMemory(packed.Data(), CompressedSize);
+			UncompressZipLump(Cache, mr, Method, LumpSize, CompressedSize, GPFlags);
+			RefCount = 1;
+			return 1;
+		}
+		Owner->Reader.Seek(Position, FileReader::SeekSet);
+	}
+#endif
 	UncompressZipLump(Cache, Owner->Reader, Method, LumpSize, CompressedSize, GPFlags);
 	RefCount = 1;
 	return 1;

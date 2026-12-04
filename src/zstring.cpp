@@ -295,7 +295,9 @@ int FString::FormatHelper (void *data, const char *cstr, int len)
 {
 	FString *str = (FString *)data;
 	size_t len1 = str->Len();
-	if (len1 + len > str->Data()->AllocLen || str->Chars == &NullString.Nothing[0])
+	// [Vita] Also when the buffer is shared: appending to a copy of a string
+	// must not write into the original (it renamed textures).
+	if (len1 + len > str->Data()->AllocLen || str->Chars == &NullString.Nothing[0] || str->Data()->RefCount > 1)
 	{
 		str->ReallocBuffer((len1 + len + 127) & ~127);
 	}

@@ -114,6 +114,7 @@ unsigned long long VitaLastFrameUS = 0;
 VitaProfCounter VitaProfTexture, VitaProfTexDecode, VitaProfSound, VitaProfTics, VitaProfDraw, VitaProfSwap;
 
 #include <map>
+#include <algorithm>
 static std::map<std::string, int> VitaTexCreates;	// texture name -> times created
 
 unsigned long long Vita_TimeUS()
@@ -122,7 +123,7 @@ unsigned long long Vita_TimeUS()
 }
 
 static int VitaProfLines = 0;			// keep the log from growing without bound
-static const int VitaProfMaxLines = 400;
+static const int VitaProfMaxLines = 4000;	// a level load alone can log several hundred
 
 void Vita_ProfItem(VitaProfCounter &c, unsigned long long startUS, const char *kind, const char *name)
 {
@@ -160,8 +161,11 @@ void Vita_FrameDone()
 	{
 		lastPeakCheck = now;
 		UpdateHeapPeak();
+		static int logTicks = 0;
+		if (VitaProfEnabled && ++logTicks % 5 == 0) Vita_LogMemory("playing");	// every 10 s
 	}
-	if (VitaProfEnabled && frame >= 50000 && VitaProfLines < VitaProfMaxLines)
+	bool vitaHitch = VitaProfEnabled && frame >= 50000 && VitaProfLines < VitaProfMaxLines;
+	if (vitaHitch)
 	{
 		VitaProfLines++;
 		Vita_Trace("hitch: frame %.1f ms = tics %.1f + draw %.1f + GPU wait %.1f | textures %d (%.1f ms, decode %.1f) | sounds %d (%.1f ms)",
@@ -169,7 +173,25 @@ void Vita_FrameDone()
 			VitaProfTics.us / 1000.0, VitaProfDraw.us / 1000.0, VitaProfSwap.us / 1000.0,
 			VitaProfTexture.count, VitaProfTexture.us / 1000.0, VitaProfTexDecode.us / 1000.0,
 			VitaProfSound.count, VitaProfSound.us / 1000.0);
+		Vita_Trace("  draw calls %d (%.1f ms), buffer uploads %d (%.1f ms) | card reads %d (%.1f ms, %.0f KB)",
+			VitaProfGLDraw.count, VitaProfGLDraw.us / 1000.0, VitaProfGLBuffer.count, VitaProfGLBuffer.us / 1000.0,
+			VitaProfIO.count, VitaProfIO.us / 1000.0, VitaProfIOBytes / 1024.0);
+		Vita_Trace("  draw parts: 3D view %.1f = BSP %.1f (sprites %.1f, %d) + opaque %.1f + translucent %.1f (%d items) + weapon/2D %.1f | outside 3D view %.1f",
+			VitaProfView.us / 1000.0, VitaProfBSP.us / 1000.0, VitaProfSprites.us / 1000.0, VitaProfSprites.count,
+			VitaProfOpaque.us / 1000.0, VitaProfTransl.us / 1000.0, VitaProfTranslItems, VitaProfEnd2D.us / 1000.0,
+			(VitaProfDraw.us > VitaProfView.us ? VitaProfDraw.us - VitaProfView.us : 0) / 1000.0);
+		Vita_Trace("  draw items: sort %.1f | walls %.1f (%d), flats %.1f (%d), sprites %.1f (%d) of which models %.1f (%d)",
+			VitaProfTransSort.us / 1000.0, VitaProfDrawWall.us / 1000.0, VitaProfDrawWall.count, VitaProfDrawFlat.us / 1000.0, VitaProfDrawFlat.count,
+			VitaProfDrawSprite.us / 1000.0, VitaProfDrawSprite.count, VitaProfDrawModel.us / 1000.0, VitaProfDrawModel.count);
 	}
+	VitaProfTransSort = VitaProfDrawWall = VitaProfDrawFlat = VitaProfDrawSprite = VitaProfDrawModel = VitaProfCounter();
+	VitaProfView = VitaProfBSP = VitaProfSprites = VitaProfOpaque = VitaProfTransl = VitaProfEnd2D = VitaProfCounter();
+	VitaProfTranslItems = 0;
+	VitaProfGLDraw = VitaProfCounter();
+	VitaProfGLBuffer = VitaProfCounter();
+	VitaProfIO = VitaProfCounter();
+	VitaProfIOBytes = 0;
+	Vita_ThinkerProfileFrame(vitaHitch);	// logs the costly actor classes of a slow frame
 	// Writing the log line takes time too; do not count it against the next frame.
 	last = Vita_TimeUS();
 	VitaProfTexture = VitaProfCounter();
@@ -199,8 +221,12 @@ void Vita_LogMemory(const char *when)
 	// at start-up and safe to read.
 	UpdateHeapPeak();
 	struct mallinfo mi = mallinfo();
-	Vita_Log("Memory (%s): heap used %.1f (peak %.1f) of %.1f MB; GPU pools VRAM %.1f, RAM %.1f, phycont %.1f MB",
+	// arena: taken from the heap so far; free: holes inside it; top: the
+	// unbroken free space at its end (a big block can only come from there
+	// or a hole as large).
+	Vita_Log("Memory (%s): heap used %.1f (peak %.1f) of %.1f MB, arena %.1f, free %.1f in %d holes, top %.1f; GPU pools VRAM %.1f, RAM %.1f, phycont %.1f MB",
 		when, MB(mi.uordblks), MB(VitaHeapPeak), MB(_newlib_heap_size_user),
+		MB(mi.arena), MB(mi.fordblks), (int)mi.ordblks, MB(mi.keepcost),
 		MB(vglMemTotal(VGL_MEM_VRAM)), MB(vglMemTotal(VGL_MEM_RAM)), MB(vglMemTotal(VGL_MEM_PHYCONT)));
 }
 
@@ -286,7 +312,7 @@ static void QuitProcess(int result, bool stopWorkers)
 		Vita_WaitForGPU();
 		// Let a sound cache write in progress finish, then make sure everything
 		// written (settings, cache, log) is on the card before the process goes.
-		if (stopWorkers) VitaSndCache_Shutdown();
+		if (stopWorkers) { Vita_LumpPrefetchShutdown(); VitaSndCache_Shutdown(); }
 		fflush(stdout);
 		Vita_SyncCard();
 	}
@@ -332,6 +358,7 @@ static void Vita_Terminate()
 
 void Vita_Init(int &argc, char **&argv)
 {
+	Vita_ProfSetMainThread();
 	std::set_terminate(Vita_Terminate);
 
 	// Full speed: 444 MHz CPU, 222 MHz bus/GPU, 166 MHz GPU crossbar.

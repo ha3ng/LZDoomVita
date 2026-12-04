@@ -25,6 +25,9 @@
 **
 */
 
+#ifdef __vita__
+#include "vita/vita_system.h"
+#endif
 #include "gl/system/gl_system.h"
 #include "p_local.h"
 #include "p_effect.h"
@@ -475,7 +478,12 @@ void GLSprite::Draw(int pass)
 		}
 		else
 		{
-			gl_RenderModel(this);
+			{
+#ifdef __vita__
+				VitaProfScope vitaProfScope(VitaProfDrawModel);
+#endif
+				gl_RenderModel(this);
+			}
 		}
 	}
 
@@ -700,6 +708,9 @@ inline bool IsDistanceCulled(AActor* thing)
 
 void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool isSpriteShadow)
 {
+#ifdef __vita__
+	VitaProfScope vitaProfScope(VitaProfSprites);
+#endif
 	sector_t rs;
 	sector_t * rendersector;
 
@@ -877,9 +888,25 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 
 		if (!patch.isValid()) return;
 		int type = thing->renderflags & RF_SPRITETYPEMASK;
+#ifdef __vita__
+		{
+			// [Vita] Making the material of a new sprite frame decodes its
+			// image (TrimBorders), so wait until its lump has been read on the
+			// other core instead of reading it from the card here.
+			FTexture *vtex = TexMan[patch];
+			if (vtex != nullptr && !vtex->bHasCanvas && !vtex->bWarped)
+			{
+				bool vexpand = (type == RF_FACESPRITE) && !vtex->gl_info.bNoExpand;
+				if (vtex->gl_info.Material[vexpand] == nullptr && !Vita_LumpReady(vtex->GetSourceLump(), false)) return;
+			}
+		}
+#endif
 		gltexture = FMaterial::ValidateTexture(patch, (type == RF_FACESPRITE), false);
 		if (!gltexture)
 			return;
+#ifdef __vita__
+		if (!gltexture->VitaSpriteReady()) return;	// still being read from the card
+#endif
 
 		vt = gltexture->GetSpriteVT();
 		vb = gltexture->GetSpriteVB();

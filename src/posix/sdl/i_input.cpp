@@ -34,6 +34,7 @@
 #include <ctype.h>
 #ifdef __vita__
 #include "vita/vita_system.h"
+#include <psp2/touch.h>
 #else
 #define VITA_TRACE(...) ((void)0)
 #endif
@@ -578,6 +579,58 @@ void I_GetEvent ()
 
 #ifdef __vita__
 void Vita_GyroTic();
+
+// Reserve Joy29..32, away from both the physical buttons and menu shortcuts.
+static void Vita_TouchButtons()
+{
+	static bool initialized;
+	static SceTouchPanelInfo panel;
+	static unsigned held, blocked;
+	if (!initialized)
+	{
+		sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+		if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &panel) < 0 ||
+			panel.maxDispX <= panel.minDispX || panel.maxDispY <= panel.minDispY)
+		{
+			panel.minDispX = panel.minDispY = 0;
+			panel.maxDispX = 1919;
+			panel.maxDispY = 1087;
+		}
+		initialized = true;
+	}
+	SceTouchData touch;
+	int samples = sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+	bool enabled = menuactive == MENU_WaitKey ||
+		(!GUICapture && menuactive == MENU_Off && gamestate == GS_LEVEL && !paused && !demoplayback);
+	if (samples == 0 && enabled) return;
+	unsigned mask = 0;
+	if (samples > 0)
+	{
+		int width = panel.maxDispX - panel.minDispX + 1;
+		int height = panel.maxDispY - panel.minDispY + 1;
+		for (int i = 0; i < touch.reportNum; ++i)
+		{
+			int x = int(touch.report[i].x) - panel.minDispX;
+			int y = int(touch.report[i].y) - panel.minDispY;
+			if (x < 0 || x >= width || y < 0 || y >= height) continue;
+			if ((x >= width/4 && x < width*3/4) || (y >= height/4 && y < height*3/4)) continue;
+			mask |= 1u << ((y < height/2 ? 2 : 0) + (x >= width/2));
+		}
+	}
+	// A finger resting on the menu must lift before it can trigger an action.
+	if (!enabled) blocked = samples > 0 ? mask : blocked | held;
+	else if (samples > 0) blocked &= mask;
+	mask &= ~blocked;
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!((held ^ mask) & (1u << i))) continue;
+		event_t ev = {};
+		ev.type = (mask & (1u << i)) ? EV_KeyDown : EV_KeyUp;
+		ev.data1 = KEY_FIRSTJOYBUTTON + 28 + i;
+		D_PostEvent(&ev);
+	}
+	held = mask;
+}
 #endif
 void I_StartTic ()
 {
@@ -585,6 +638,7 @@ void I_StartTic ()
 	I_CheckNativeMouse ();
 	I_GetEvent ();
 #ifdef __vita__
+	Vita_TouchButtons();
 	Vita_GyroTic();	// [Vita] gyro aiming
 #endif
 }

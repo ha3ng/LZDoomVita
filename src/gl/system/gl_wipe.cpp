@@ -45,6 +45,28 @@
 #include "gl/utility/gl_templates.h"
 #include "gl/data/gl_vertexbuffer.h"
 #include "gl/renderer/gl_2ddrawer.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+
+// vitaGL's glCopyTexSubImage2D reads into an unchecked full-frame
+// vglMalloc allocation. Use fixed-size strips on the render thread.
+static bool VitaCopyWipe(int x, int y, int width, int height)
+{
+	alignas(64) static uint32_t pixels[8192];
+	if (width <= 0 || width > 960 || height <= 0 || height > 544 ||
+		x < 0 || y < 0 || x > 960 - width || y > 544 - height) return false;
+	const int rows = 8192 / width;
+	for (int row = 0; row < height; row += rows)
+	{
+		int n = height - row < rows ? height - row : rows;
+		glReadPixels(x, y + row, width, n, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		if (!Vita_CheckTextureUpload("Wipe read", width, n)) return false;
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, row, width, n, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		if (!Vita_CheckTextureUpload("Wipe copy", width, n)) return false;
+	}
+	return true;
+}
+#endif
 
 
 //===========================================================================
@@ -124,12 +146,31 @@ bool OpenGLFrameBuffer::WipeStartScreen(int type)
 
 	const auto &viewport = GLRenderer->mScreenViewport;
 	wipestartscreen = new FHardwareTexture(viewport.width, viewport.height, true);
-	wipestartscreen->CreateTexture(NULL, viewport.width, viewport.height, 0, false, 0, "WipeStartScreen");
+	const auto startId = wipestartscreen->CreateTexture(NULL, viewport.width, viewport.height, 0, false, 0, "WipeStartScreen");
+#ifdef __vita__
+	if (!startId)
+	{
+		wipeendscreen = nullptr;
+		WipeCleanup();
+		return false;
+	}
+#else
+	(void)startId;
+#endif
 	GLRenderer->mSamplerManager->Bind(0, CLAMP_NOFILTER, -1);
 	GLRenderer->mSamplerManager->Bind(1, CLAMP_NONE, -1);
 	glFinish();
 	wipestartscreen->Bind(0, false, false);
 
+#ifdef __vita__
+	if (FGLRenderBuffers::IsEnabled()) GLRenderer->mBuffers->BindCurrentFB();
+	if (!VitaCopyWipe(viewport.left, viewport.top, viewport.width, viewport.height))
+	{
+		wipeendscreen = nullptr;
+		WipeCleanup();
+		return false;
+	}
+#else
 	const auto copyPixels = [&viewport]()
 	{
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport.left, viewport.top, viewport.width, viewport.height);
@@ -153,6 +194,7 @@ bool OpenGLFrameBuffer::WipeStartScreen(int type)
 		glReadBuffer(readbuffer);
 	}
 
+#endif
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
@@ -174,7 +216,16 @@ void OpenGLFrameBuffer::WipeEndScreen()
 
 	const auto &viewport = GLRenderer->mScreenViewport;
 	wipeendscreen = new FHardwareTexture(viewport.width, viewport.height, true);
-	wipeendscreen->CreateTexture(NULL, viewport.width, viewport.height, 0, false, 0, "WipeEndScreen");
+	const auto endId = wipeendscreen->CreateTexture(NULL, viewport.width, viewport.height, 0, false, 0, "WipeEndScreen");
+#ifdef __vita__
+	if (!endId)
+	{
+		WipeCleanup();
+		return; // Update will unlock the frame when WipeDo sees no textures.
+	}
+#else
+	(void)endId;
+#endif
 	GLRenderer->mSamplerManager->Bind(0, CLAMP_NOFILTER, -1);
 	glFinish();
 	wipeendscreen->Bind(0, false, false);
@@ -182,7 +233,15 @@ void OpenGLFrameBuffer::WipeEndScreen()
 	if (FGLRenderBuffers::IsEnabled())
 		GLRenderer->mBuffers->BindCurrentFB();
 
+#ifdef __vita__
+	if (!VitaCopyWipe(viewport.left, viewport.top, viewport.width, viewport.height))
+	{
+		WipeCleanup();
+		return;
+	}
+#else
 	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport.left, viewport.top, viewport.width, viewport.height);
+#endif
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

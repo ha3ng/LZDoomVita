@@ -60,6 +60,36 @@
 #include "gl/renderer/gl_renderer.h" // for menu blur
 #include "scripting/types.h"
 #include "m_misc.h"
+#ifdef __vita__
+#include <string>
+
+// Snapshot only at menu boundaries. No polling or card I/O while playing.
+static std::string VitaBeforeMenu;
+static bool VitaMenuOpen, VitaRetrySave;
+
+static std::string VitaSettingsSnapshot()
+{
+	extern FBaseCVar *CVars;
+	std::string state;
+	state.reserve(32768);
+	for (auto var = CVars; var; var = var->GetNext())
+	{
+		if ((var->GetFlags() & (CVAR_ARCHIVE | CVAR_NOSAVE)) != CVAR_ARCHIVE) continue;
+		if (var->GetName()) state += var->GetName();
+		state += char(0);
+		const char *value = var->GetGenericRep(CVAR_String).String;
+		if (value) state += value;
+		state += char(0);
+	}
+	for (auto keys : { &Bindings, &DoubleBindings, &AutomapBindings })
+		for (int key = 0; key < NUM_KEYS; ++key)
+		{
+			state += keys->GetBinding(key).GetChars();
+			state += char(0);
+		}
+	return state;
+}
+#endif
 
 int DMenu::InMenu;
 //
@@ -378,6 +408,13 @@ void M_StartControlPanel (bool makeSound)
 
 void M_ActivateMenu(DMenu *menu)
 {
+#ifdef __vita__
+	if (!VitaMenuOpen && GameConfig && gameinfo.ConfigName.IsNotEmpty())
+	{
+		VitaBeforeMenu = VitaSettingsSnapshot();
+		VitaMenuOpen = true;
+	}
+#endif
 	if (menuactive == MENU_Off) menuactive = MENU_On;
 	if (CurrentMenu != nullptr && CurrentMenu->mMouseCapture)
 	{
@@ -882,6 +919,18 @@ void M_ClearMenus()
 	}
 	V_SetBorderNeedRefresh();
 	menuactive = MENU_Off;
+#ifdef __vita__
+	if (VitaMenuOpen)
+	{
+		VitaMenuOpen = false;
+		if (GameConfig && (VitaRetrySave || VitaBeforeMenu != VitaSettingsSnapshot()))
+		{
+			VitaRetrySave = !M_SaveDefaults(nullptr);
+			if (VitaRetrySave) Printf("Could not save settings to lzdoom.ini.\n");
+		}
+		VitaBeforeMenu.clear();
+	}
+#endif
 }
 
 //=============================================================================

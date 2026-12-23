@@ -89,7 +89,26 @@ void GLSkyInfo::init(int sky1, PalEntry FadeColor)
 			sky2 = true;
 			x_offset[0] = GLRenderer->mSky2Pos;
 		}
+#ifdef __vita__
+		// If both layers resolve to one sky, draw it as the opaque base
+		// with caps. The overlay pass alone has no base to blend against.
+		if (doublesky && (!texture[0] || texture[0] == texture[1]))
+		{
+			if (texture[1])
+			{
+				texture[0] = texture[1];
+				skytexno1 = sky1texture;
+				sky2 = false;
+				x_offset[0] = x_offset[1];
+			}
+			texture[1] = nullptr;
+			doublesky = false;
+		}
+		if (!texture[0]) sky2 = false;
+		if (!texture[0])
+#else
 		else if (!doublesky)
+#endif
 		{
 			texture[0] = FMaterial::ValidateTexture(sky1texture, false, true);
 			skytexno1 = sky1texture;

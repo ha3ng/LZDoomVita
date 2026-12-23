@@ -1,4 +1,4 @@
-# LZDoom for PS Vita — v0.3.0
+# LZDoom for PS Vita — v0.3.1
 
 A port of [LZDoom](https://github.com/drfrag666/gzdoom) 3.88b to the PlayStation Vita,
 using SDL2 with the vitaGL backend. LZDoom's original readme is
@@ -8,7 +8,7 @@ using SDL2 with the vitaGL backend. LZDoom's original readme is
 
 ## Status
 
-- **Hardware testing.** Earlier builds run Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic on a Vita. The 0.3.0 changes need a hardware test.
+- **Hardware testing.** Earlier builds run Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic on a Vita. The 0.3.1 sky rendering fix still needs testing on a Vita.
 - Rendering uses LZDoom's OpenGL **legacy (fixed-function) path** through vitaGL.
 - Sound uses OpenAL Soft, with libsndfile and mpg123 for music and sound files.
 - A launcher picks the game and mods. Quitting the game returns to the launcher.
@@ -121,17 +121,28 @@ The left stick moves and the right stick looks.
 | Cross | Jump |
 | Circle | Crouch |
 | Square | Use (doors, switches) |
-| Triangle / D-pad right | Next weapon |
+| Triangle | Reload |
+| D-pad right | Next weapon |
 | D-pad left | Previous weapon |
 | D-pad up | Automap |
-| D-pad down | Reload |
+| D-pad down | Toggle always run |
 | Select | Scoreboard |
 | Start | Main menu |
 
 In menus, use the D-pad or left stick to move, Cross to accept, Circle to go back
 and L/R to change page.
 
-You can change the controls in *Options > Customize Controls*.
+Open *Options > PS Vita Options > Button mapping* and use Left / Right to
+change any of the 12 buttons or four front touch corners. Each corner covers
+a quarter of the screen width and height. The middle stays inactive.
+Touch starts unbound except in Heretic and Hexen, where the bottom left
+uses an artifact and Select cycles items. Assign Main menu to another
+physical button before changing Start.
+
+Mappings are stored per IWAD filename. Changed settings are saved when
+you close the entire in-game menu and again on normal exit. Mods using the same
+IWAD share a layout. On first use, the old Triangle and D-pad down defaults
+are updated. Use *Options > Customize Controls* for mod-specific actions.
 
 **Gyro aiming:** turn it on in *Options > PS Vita Options*. Turning or tilting the Vita
 then turns the view, together with the right stick. It is off by default.
@@ -174,9 +185,7 @@ These are in *Options > PS Vita Options* in the game:
 | Gyro sensitivity | 1.0 | At 1.0 the view turns as far as the Vita does. |
 | 60 Hz frame pacing | On | Uses the existing r_ticstability setting. Sleeps only for time left before the next draw during uncapped gameplay. |
 | Show FPS counter | Off | Saved in the game configuration. The launcher leaves it alone. |
-| Log slow frames | Off | Writes slow frames to `lzdoom.log`, for bug reports. Costs speed. |
 | Cull offscreen sprites | On | Skip offscreen sprites, flat blood pools and wall decals in the main view. Disable to check for missing sprites. |
-| Log frame stats (300 frames) | Off | Session only. Writes one performance summary per 300 gameplay frames. |
 
 The map preloader follows up to three levels of actor references and four
 direct script calls per state action. It never runs actions to predict their
@@ -205,13 +214,13 @@ Compare `Loading to first frame`, `load Texman.Init`, `Scripts (ms)`,
 The 2D title and its menu target 60 Hz while page timers keep the normal
 35 Hz game clock. An explicit cl_capfps limit still takes precedence.
 After 120 title frames the log reports title FPS and game ticks per second
-once per launch, independently of the gameplay statistics option.
+once per launch, independently of the gameplay statistics command.
 
 ### Measuring a heavy mod on Vita
 
 On upgrades, saved lighting settings take precedence. For a speed test, turn
-Dynamic lights and Log slow frames off, build the sound cache and enable Log
-frame stats. Replay the same fight from the same save with the same mod load order.
+Dynamic lights off, build the sound cache and run `vita_framestats 1`
+in the console for this session. Replay the same fight from the same save with the same mod load order.
 Keep cold and warmed runs separate. Compare several 300-frame windows from
 `ux0:data/lzdoom/lzdoom.log`. Pausing or opening the menu restarts the window.
 
@@ -266,7 +275,7 @@ All Vita changes are marked `[Vita]` in the source.
 - `src/vita/vita_gyro.cpp`: gyro aiming (called from `src/posix/sdl/i_input.cpp`).
 - `src/vita/vita_lumpprefetch.cpp`: reads sprite images on another CPU core
   (used from `src/gl/scene/gl_sprite.cpp`).
-- `src/vita/vita_glprof.cpp`, `src/dthinker.cpp`: the measurements behind *Log slow frames*.
+- `src/vita/vita_glprof.cpp`, `src/dthinker.cpp`: the measurements behind the developer command `vita_hitchlog`.
 - `src/zstring.cpp`: appending to a copy of a string no longer changes the original.
 - `src/gl/`:
   - texture precaching

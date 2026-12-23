@@ -1376,3 +1376,42 @@ class OptionMenuItemScaleSlider : OptionMenuItemSlider
 	
 }
 
+
+// One entry per Vita input. Read live bindings so Customize Controls and
+// mod-defined commands keep working without a second set of CVars.
+class OptionMenuItemVitaButton : OptionMenuItemOptionBase
+{
+	int mVitaKey;
+
+	OptionMenuItemVitaButton Init(String label, int joy)
+	{
+		Super.Init(label, 'none', 'VitaActions', null, 0);
+		// KEY_FIRSTJOYBUTTON in doomdef.h, with one-based Joy numbers.
+		mVitaKey = 0x108 + clamp(joy, 1, 32) - 1;
+		return self;
+	}
+
+	override int GetSelection()
+	{
+		String cmd = Bindings.GetBinding(mVitaKey);
+		int count = OptionValues.GetCount(mValues);
+		for (int i = 0; i < count; ++i)
+			if (cmd ~== OptionValues.GetTextValue(mValues, i)) return i;
+		return -1;
+	}
+
+	override void SetSelection(int selection)
+	{
+		if (selection < 0 || selection >= OptionValues.GetCount(mValues)) return;
+		String cmd = OptionValues.GetTextValue(mValues, selection);
+		// Keep the menu reachable when reassigning Start.
+		if (Bindings.GetBinding(mVitaKey) ~== "menu_main" && !(cmd ~== "menu_main"))
+		{
+			bool other = false;
+			for (int i = 0; i < 12; ++i)
+				if (0x108 + i != mVitaKey && Bindings.GetBinding(0x108 + i) ~== "menu_main") other = true;
+			if (!other) return;
+		}
+		Bindings.SetBind(mVitaKey, cmd);
+	}
+}

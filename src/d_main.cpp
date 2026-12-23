@@ -158,7 +158,7 @@ extern unsigned long long VitaTrimUS;
 EXTERN_CVAR(Bool, r_ticstability)
 EXTERN_CVAR(Bool, cl_capfps)
 // [Vita] Log slow frames and slow loads to lzdoom.log (off by default).
-CUSTOM_CVAR(Bool, vita_hitchlog, false, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
+CUSTOM_CVAR(Bool, vita_hitchlog, false, 0)
 {
 	VitaProfEnabled = self;
 }
@@ -2966,6 +2966,10 @@ static int D_DoomMain_Internal (void)
 
 		// [RH] Load custom key and weapon settings from WADs
 		D_LoadWadSettings ();
+#ifdef __vita__
+		extern void Vita_LoadButtons(const char *);
+		Vita_LoadButtons(gameinfo.ConfigName);
+#endif
 
 		// [GRB] Check if someone used clearplayerclasses but not addplayerclass
 		if (PlayerClasses.Size () == 0)

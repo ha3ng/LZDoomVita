@@ -2808,6 +2808,7 @@ OptionMenu "VitaOptions" protected
 	StaticText "Each light redraws the surfaces it touches.", 0
 	StaticText "Turning lights off helps most in big explosions.", 0
 	StaticText " "
+	Option "Cull offscreen sprites", "vita_spritecull", "OnOff"
 	Option "Trim transparent sprite corners", "vita_spritecuts", "OnOff"
 	Option "Preload map effects and sounds", "vita_blastcache", "OnOff"
 	Option "Preload level textures",		"vita_precache",		"OnOff"
@@ -2817,6 +2818,7 @@ OptionMenu "VitaOptions" protected
 	Option "Rippling liquids",				"vita_softwarp",		"OnOff"
 	StaticText " "
 	StaticText "Controls", 1
+	Submenu "Button mapping", "VitaButtons"
 	Option "Gyro aiming",					"vita_gyro",			"OnOff"
 	Slider "Gyro sensitivity",				"vita_gyro_sens",		0.25, 3.0, 0.25, 2
 	StaticText "Turning or tilting the Vita turns the view.", 0
@@ -2825,9 +2827,53 @@ OptionMenu "VitaOptions" protected
 	Option "60 Hz frame pacing", "r_ticstability", "OnOff"
 	Option "Show FPS counter",				"vid_fps",				"OnOff"
 	StaticText " "
-	StaticText "Troubleshooting", 1
-	Option "Log frame stats (300 frames)", "vita_framestats", "OnOff"
-	Option "Cull offscreen sprites", "vita_spritecull", "OnOff"
-	Option "Log slow frames",				"vita_hitchlog",		"OnOff"
-	StaticText "Writes to ux0:data/lzdoom/lzdoom.log; costs speed.", 0
+}
+
+OptionString "VitaActions"
+{
+	"", "Unbound"
+	"+attack", "Fire"
+	"+altattack", "Alt fire"
+	"+reload", "Reload"
+	"+use", "Use"
+	"+jump", "Jump"
+	"+crouch", "Crouch"
+	"toggle cl_run", "Toggle run"
+	"+speed", "Run / walk"
+	"weapprev", "Previous weapon"
+	"weapnext", "Next weapon"
+	"togglemap", "Automap"
+	"+showscores", "Scoreboard"
+	"invuse", "Use item"
+	"invprev", "Previous item"
+	"invnext", "Next item"
+	"+zoom", "Zoom"
+	"+user1", "User 1"
+	"+user2", "User 2"
+	"+user3", "User 3"
+	"+user4", "User 4"
+	"menu_main", "Main menu"
+}
+
+OptionMenu "VitaButtons" protected
+{
+	Title "Button mapping"
+	StaticText "Left / Right to change. Close menus to save.", 0
+	StaticText "Keep Main menu on a physical button.", 0
+	VitaButton "Triangle", 1
+	VitaButton "Circle", 2
+	VitaButton "Cross", 3
+	VitaButton "Square", 4
+	VitaButton "L trigger", 5
+	VitaButton "R trigger", 6
+	VitaButton "D-pad up", 9
+	VitaButton "D-pad down", 7
+	VitaButton "D-pad left", 8
+	VitaButton "D-pad right", 10
+	VitaButton "Select", 11
+	VitaButton "Start", 12
+	VitaButton "Touch bottom left", 29
+	VitaButton "Touch bottom right", 30
+	VitaButton "Touch top left", 31
+	VitaButton "Touch top right", 32
 }

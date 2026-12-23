@@ -781,6 +781,13 @@ void FMaterial::Bind(int clampmode, int translation)
 			maxbound = i+1;
 		}
 	}
+#ifdef __vita__
+	else
+	{
+		// A failed upload deleted the GL texture. Let the next bind retry.
+		last = nullptr;
+	}
+#endif
 	// unbind everything from the last texture that's still active
 	for(int i=maxbound+1; i<=mMaxBound;i++)
 	{

@@ -185,6 +185,10 @@ int main (int argc, char **argv)
 
 	setlocale (LC_ALL, "C");
 
+#ifdef __vita__
+	// Front touch is handled as four buttons, never as a second mouse click.
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
 	if (SDL_Init (0) < 0)
 	{
 		fprintf (stderr, "Could not initialize SDL:\n%s\n", SDL_GetError());

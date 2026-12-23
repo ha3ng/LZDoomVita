@@ -41,6 +41,9 @@
 
 #include "doomdef.h"
 #include "gameconfigfile.h"
+#ifdef __vita__
+#include "w_wad.h"
+#endif
 #include "c_cvars.h"
 #include "c_dispatch.h"
 #include "c_bind.h"
@@ -583,35 +586,45 @@ void FGameConfigFile::DoGameSetup (const char *gamename)
 
 // Moved from DoGameSetup so that it can happen after wads are loaded
 #ifdef __vita__
-// [Vita] Key bindings are stored per game ([Doom.Bindings], [Heretic.Bindings],
-// ...). Give every game the Vita button layout the first time it is played
-// without any controller bindings, not just the game started first.
-static void Vita_DefaultJoyBindings(const char *gamename)
+// Overlay only the Vita controls after KEYCONF. Doom and Doom II share
+// Doom.Bindings, so keep the original values for the shared archive.
+static FString VitaSection;
+static FString VitaShared[16];
+static int VitaButtonKey(int index)
 {
-	// SDL button order on the Vita: Triangle, Circle, Cross, Square, L, R,
-	// Down, Left, Up, Right, Select, Start.
-	enum { TRIANGLE, CIRCLE, CROSS, SQUARE, LTRIG, RTRIG, DOWN, LEFT, UP, RIGHT, SELECT, START, NUM };
-	for (int b = 0; b < NUM; b++)
-	{
-		if (Bindings.GetBinding(KEY_FIRSTJOYBUTTON + b).IsNotEmpty()) return;	// player has their own
-	}
+	return KEY_FIRSTJOYBUTTON + (index < 12 ? index : index + 16);
+}
+
+void Vita_LoadButtons(const char *gamename)
+{
+	const char *iwad = Wads.GetWadName(Wads.GetIwadNum());
+	VitaSection.Format("%s.VitaButtons.%s", gamename, iwad ? iwad : "default");
+	VitaSection.Substitute("]", "_");
+	bool saved = GameConfig->SetSection(VitaSection);
 	bool raven = !stricmp(gamename, "Heretic") || !stricmp(gamename, "Hexen");
-	const char *binds[NUM] = {};
-	binds[RTRIG] = "+attack";
-	binds[LTRIG] = "+altattack";
-	binds[CROSS] = "+jump";
-	binds[CIRCLE] = "+crouch";
-	binds[SQUARE] = "+use";
-	binds[TRIANGLE] = "weapnext";
-	binds[LEFT] = "weapprev";
-	binds[RIGHT] = "weapnext";
-	binds[UP] = "togglemap";
-	binds[DOWN] = raven ? "invuse" : "+reload";		// Heretic/Hexen: use the selected artifact
-	binds[SELECT] = raven ? "invnext" : "+showscores";	// Heretic/Hexen: pick the next artifact
-	binds[START] = "menu_main";
-	for (int b = 0; b < NUM; b++)
+	// SDL order, followed by Joy29..32 (bottom left/right, top left/right).
+	const char *defaults[] = {
+		"+reload", "+crouch", "+jump", "+use", "+altattack", "+attack",
+		"toggle cl_run", "weapprev", "togglemap", "weapnext",
+		raven ? "invnext" : "+showscores", "menu_main",
+		raven ? "invuse" : "", "", "", ""
+	};
+	bool fresh = true;
+	for (int i = 0; i < 16; ++i)
 	{
-		if (binds[b]) Bindings.SetBind(KEY_FIRSTJOYBUTTON + b, binds[b]);
+		VitaShared[i] = Bindings.GetBinding(VitaButtonKey(i));
+		if (i < 12 && VitaShared[i].IsNotEmpty()) fresh = false;
+	}
+	for (int i = 0; i < 16; ++i)
+	{
+		int key = VitaButtonKey(i);
+		const char *action = saved ? GameConfig->GetValueForKey(KeyNames[key]) : nullptr;
+		if (action) Bindings.SetBind(key, action);
+		else if (!saved && ((fresh && VitaShared[i].IsEmpty()) ||
+			(i == 0 && VitaShared[i].Compare("weapnext") == 0) ||
+			(i == 6 && VitaShared[i].Compare(raven ? "invuse" : "+reload") == 0) ||
+			(i == 12 && raven && VitaShared[6].Compare("invuse") == 0 && VitaShared[i].IsEmpty())))
+			Bindings.SetBind(key, defaults[i]);
 	}
 }
 #endif
@@ -646,9 +659,6 @@ void FGameConfigFile::DoKeySetup(const char *gamename)
 			}
 		}
 	}
-#ifdef __vita__
-	Vita_DefaultJoyBindings(gamename);
-#endif
 	OkayToWrite = true;
 }
 
@@ -779,6 +789,22 @@ void FGameConfigFile::ArchiveGameData (const char *gamename)
 	ClearCurrentSection ();
 	C_ArchiveAliases (this);
 
+#ifdef __vita__
+	// Archiving custom commands marks and clears live bindings. Menu-close
+	// saves must leave both normal and double-tap mod commands playable.
+	const FKeyBindings active = Bindings;
+	const FKeyBindings activeDouble = DoubleBindings;
+	if (VitaSection.IsNotEmpty())
+	{
+		SetSection(VitaSection, true);
+		for (int i = 0; i < 16; ++i)
+		{
+			int key = VitaButtonKey(i);
+			SetValueForKey(KeyNames[key], active.GetBinding(key));
+			Bindings.SetBind(key, VitaShared[i]);
+		}
+	}
+#endif
 	M_SaveCustomKeys (this, section, subsection, sublen);
 
 	strcpy (subsection, "Bindings");
@@ -788,6 +814,10 @@ void FGameConfigFile::ArchiveGameData (const char *gamename)
 	strncpy (subsection, "DoubleBindings", sublen);
 	SetSection (section, true);
 	DoubleBindings.ArchiveBindings (this);
+#ifdef __vita__
+	Bindings = active;
+	DoubleBindings = activeDouble;
+#endif
 
 	strncpy (subsection, "AutomapBindings", sublen);
 	SetSection (section, true);

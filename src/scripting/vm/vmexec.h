@@ -559,11 +559,27 @@ static int ExecScriptFunc(VMFrameStack *stack, VMReturn *ret, int numret)
 		pc += 1 + JMPOFS(pc+1);
 		NEXTOP;
 	OP(PARAMI):
+#ifdef __vita__
+		// Runs of integer defaults are common in spawn and attack calls.
+		// Keep the bytecode unchanged so jumps into a run still work.
+		{
+			unsigned count = f->NumParam;
+			for (;;)
+			{
+				assert(count < sfunc->MaxParam);
+				::new(&reg.param[count++]) VMValue(ABCs);
+				if (pc[1].op != OP_PARAMI) break;
+				++pc;
+			}
+			f->NumParam = count;
+		}
+#else
 		assert(f->NumParam < sfunc->MaxParam);
 		{
 			VMValue *param = &reg.param[f->NumParam++];
 			::new(param) VMValue(ABCs);
 		}
+#endif
 		NEXTOP;
 	OP(PARAM):
 		assert(f->NumParam < sfunc->MaxParam);
@@ -572,7 +588,12 @@ static int ExecScriptFunc(VMFrameStack *stack, VMReturn *ret, int numret)
 			b = BC;
 			if (a == REGT_NIL)
 			{
+#ifdef __vita__
+				// NIL may stand for any scalar, including a double.
+				::new(param) VMValue(0.0);
+#else
 				::new(param) VMValue();
+#endif
 			}
 			else
 			{
@@ -691,14 +712,18 @@ static int ExecScriptFunc(VMFrameStack *stack, VMReturn *ret, int numret)
 			int numret;
 
 			b = B;
-			FillReturns(reg, f, returns, pc+1, C);
+#ifdef __vita__
+			if (C)
+#endif
+				FillReturns(reg, f, returns, pc+1, C);
 			if (call->VarFlags & VARF_Native)
 			{
 				try
 				{
-					VMCycles[0].Unclock();
+					const bool measureStat = MeasureScriptStats();
+					if (measureStat) VMCycles[0].Unclock();
 					numret = static_cast<VMNativeFunction *>(call)->NativeCall(VM_INVOKE(reg.param + f->NumParam - b, b, returns, C, call->RegTypes));
-					VMCycles[0].Clock();
+					if (measureStat) VMCycles[0].Clock();
 				}
 				catch (CVMAbortException &err)
 				{

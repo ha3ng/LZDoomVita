@@ -414,6 +414,11 @@ unsigned int S_GetMSLength(FSoundID sound)
 		}
 	}
 
+#ifdef __vita__
+	// Resolve player-specific and random mappings above before using the index.
+	if (!sfx->data.isValid() && sfx->link == sfxinfo_t::NO_LINK)
+		return soundEngine->GetMSLength(FSoundID(int(sfx - &S_sfx[0])));
+#endif
 	sfx = soundEngine->LoadSound(sfx);
 	if (sfx != NULL) return GSnd->GetMSLength(sfx->data);
 	else return 0;

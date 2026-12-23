@@ -404,8 +404,22 @@ FTextureID LoadSkin(const char * path, const char * fn)
 //
 //===========================================================================
 
+#ifdef __vita__
+// [Vita] Hash just the lookup key. Both insertion and lookup still use the
+// same collision chains and compare all three fields for equality.
+static unsigned VitaModelHash(const PClass *type, int sprite, int frame)
+{
+	unsigned key = unsigned(uintptr_t(type) >> 2) * 16777619u;
+	key = (key ^ uint16_t(sprite)) * 16777619u;
+	key ^= uint16_t(frame);
+	return key ^ (key >> 16);
+}
+#endif
 static int ModelFrameHash(FSpriteModelFrame * smf)
 {
+#ifdef __vita__
+	return int(VitaModelHash(smf->type, smf->sprite, smf->frame));
+#else
 	const uint32_t *table = GetCRCTable ();
 	uint32_t hash = 0xffffffff;
 
@@ -417,6 +431,7 @@ static int ModelFrameHash(FSpriteModelFrame * smf)
 		hash = CRC1 (hash, *s, table);
 	}
 	return hash ^ 0xffffffff;
+#endif
 }
 
 //===========================================================================
@@ -915,6 +930,9 @@ FSpriteModelFrame * FindModelFrame(const PClass * ti, int sprite, int frame, boo
 {
 	if (GetDefaultByType(ti)->hasmodel)
 	{
+#ifdef __vita__
+		int hash = SpriteModelHash[VitaModelHash(ti, sprite, frame) % SpriteModelFrames.Size()];
+#else
 		FSpriteModelFrame smf;
 
 		memset(&smf, 0, sizeof(smf));
@@ -923,6 +941,7 @@ FSpriteModelFrame * FindModelFrame(const PClass * ti, int sprite, int frame, boo
 		smf.frame=frame;
 
 		int hash = SpriteModelHash[ModelFrameHash(&smf) % SpriteModelFrames.Size()];
+#endif
 
 		while (hash>=0)
 		{

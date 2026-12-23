@@ -44,6 +44,10 @@
 #include "gl/textures/gl_material.h"
 #include "gl/utility/gl_clock.h"
 #include "gl/renderer/gl_quaddrawer.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#include "vita/vita_frustum.h"
+#endif
 
 struct DecalVertex
 {
@@ -86,15 +90,6 @@ void GLWall::DrawDecal(DBaseDecal *decal)
 	flipx = SpriteFrames[sprites[decal->sprite].spriteframes + decal->frame].flip & 1;
 	}
 	*/
-
-	FTexture *texture = TexMan[decalTile];
-	if (texture == NULL) return;
-
-	FMaterial *tex;
-
-
-	tex = FMaterial::ValidateTexture(texture, true);
-
 
 	// the sectors are only used for their texture origin coordinates
 	// so we don't need the fake sectors for deep water etc.
@@ -149,6 +144,24 @@ void GLWall::DrawDecal(DBaseDecal *decal)
 		}
 	}
 	
+	FTexture *texture = TexMan[decalTile];
+	if (texture == NULL) return;
+
+	FMaterial *tex;
+
+
+#ifdef __vita__
+	// Apply the same background read and first-use limits as actor sprites.
+	if (!texture->bWarped && !texture->bHasCanvas &&
+		!texture->gl_info.Material[!texture->gl_info.bNoExpand] &&
+		!Vita_LumpReady(texture->GetSourceLump(), false)) return;
+#endif
+	tex = FMaterial::ValidateTexture(texture, true);
+#ifdef __vita__
+	if (!tex) return;
+#endif
+
+
 	if (decal->RenderFlags & RF_FULLBRIGHT)
 	{
 		light = 255;
@@ -272,6 +285,16 @@ void GLWall::DrawDecal(DBaseDecal *decal)
 	}
 
 
+#ifdef __vita__
+	// The clipped ends can have different heights on sloped walls.
+	if (VitaSpriteView.Outside(dv[0].x, dv[0].y, dv[3].x, dv[3].y,
+		std::min(dv[0].z, dv[3].z), std::max(dv[1].z, dv[2].z)))
+	{
+		++VitaCulled.decals;
+		return;
+	}
+	if (!tex->VitaSpriteReady()) return;
+#endif
 	if (flipx)
 	{
 		float ur = tex->GetUR();
@@ -374,6 +397,15 @@ void GLWall::DoDrawDecals()
 {
 	if (seg->sidedef && seg->sidedef->AttachedDecals)
 	{
+#ifdef __vita__
+		// Reject the entire wall before walking its attached decal list.
+		if (VitaSpriteView.Outside(glseg.x1, glseg.y1, glseg.x2, glseg.y2,
+			std::min(zbottom[0], zbottom[1]), std::max(ztop[0], ztop[1])))
+		{
+			++VitaCulled.walls;
+			return;
+		}
+#endif
 		if (lightlist != NULL)
 		{
 			gl_RenderState.EnableSplit(true);

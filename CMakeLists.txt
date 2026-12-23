@@ -6,8 +6,8 @@ if( VITA )
 	include( "$ENV{VITASDK}/share/vita.cmake" REQUIRED )
 	# Version of the Vita port itself (the engine stays LZDoom 3.88b).
 	# Change it here only: the launcher, the log and the VPK's APP_VER use it.
-	set( VITA_PORT_VERSION "0.2.0" )
-	add_definitions( -DVITA_PORT_VERSION="${VITA_PORT_VERSION}" )
+	set( VITA_PORT_VERSION "0.3.0" )
+
 	# The engine treats the Vita as a POSIX/SDL2 platform.
 	set( UNIX TRUE )
 	set( VITA_COMMON_FLAGS "-D__vita__=1 -D__unix__=1 -fno-short-enums -fsigned-char -mcpu=cortex-a9 -mfpu=neon -mtune=cortex-a9 -fno-math-errno -g" )

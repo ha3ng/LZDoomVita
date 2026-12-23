@@ -293,6 +293,21 @@ void FRenderState::ApplyFixedFunction()
 	glColor4fv(col.vec);
 
 	glEnable(GL_BLEND);
+#ifdef __vita__
+	// [Vita] vitaGL marks its fixed-function fragment shader dirty on
+	// every alpha enable/disable, even when the state is already correct.
+	bool test = mAlphaThreshold > 0;
+	if (test != stAlphaTest || stAlphaThreshold < 0)
+	{
+		if (test) glEnable(GL_ALPHA_TEST);
+		else glDisable(GL_ALPHA_TEST);
+		stAlphaTest = test;
+		stAlphaThreshold = -1;
+	}
+	float threshold = test ? mAlphaThreshold * col.vec[3] : 0.f;
+	if (test && stAlphaThreshold != threshold) glAlphaFunc(GL_GREATER, threshold);
+	stAlphaThreshold = threshold;
+#else
 	if (mAlphaThreshold > 0)
 	{
 		glEnable(GL_ALPHA_TEST);
@@ -302,6 +317,7 @@ void FRenderState::ApplyFixedFunction()
 	{
 		glDisable(GL_ALPHA_TEST);
 	}
+#endif
 
 	if (mTextureMatrixEnabled)
 	{

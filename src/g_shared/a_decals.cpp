@@ -57,6 +57,9 @@ static const FDecalTemplate *SpreadTemplate;
 static TArray<side_t *> SpreadStack;
 
 static int ImpactCount;
+#ifdef __vita__
+int Vita_ImpactCount() { return ImpactCount; }
+#endif
 
 CVAR (Bool, cl_spreaddecals, true, CVAR_ARCHIVE)
 

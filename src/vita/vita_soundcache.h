@@ -40,6 +40,8 @@ void VitaSndCache_Shutdown();
 
 // True if this sound is on the card (ready to read).
 bool VitaSndCache_Has(uint64_t key);
+// Duration from the in-memory PCM header. Does not open the pack.
+bool VitaSndCache_LengthMS(uint64_t key, unsigned &ms);
 // True if it is on the card, known to be undecodable, or queued.
 bool VitaSndCache_Known(uint64_t key);
 // Reads a cached sound. False if it is missing or unreadable.
@@ -64,8 +66,8 @@ bool VitaSndCache_BuildAdd(uint64_t key, std::vector<uint8_t> &&compressed);
 void VitaSndCache_BuildProgress(int &written, int &failed);
 void VitaSndCache_BuildEnd();
 
-// For the launcher (before VitaSndCache_Init): what is in the cache file,
-// and removing it.
+// [Vita] Nonblocking launcher scan. PeekStats returns false while pending.
+void VitaSndCache_StartScan();
 bool VitaSndCache_PeekStats(int &sounds, long long &bytes);
 bool VitaSndCache_DeleteAll();
 

@@ -36,6 +36,7 @@
 #include "dobject.h"
 #include "v_text.h"
 #include "stats.h"
+#include "vita/vita_statclock.h"
 #include "c_dispatch.h"
 #include "templates.h"
 #include "vmintern.h"
@@ -307,9 +308,10 @@ int VMNativeFunction::NativeScriptCall(VMFunction *func, VMValue *params, int nu
 {
 	try
 	{
-		VMCycles[0].Unclock();
+		const bool measureStat = MeasureScriptStats();
+		if (measureStat) VMCycles[0].Unclock();
 		numret = static_cast<VMNativeFunction *>(func)->NativeCall(VM_INVOKE(params, numparams, returns, numret, func->RegTypes));
-		VMCycles[0].Clock();
+		if (measureStat) VMCycles[0].Clock();
 
 		return numret;
 	}
@@ -400,8 +402,17 @@ VMFrame *VMFrameStack::AllocFrame(VMScriptFunction *func)
 	frame->NumRegS = func->NumRegS;
 	frame->NumRegA = func->NumRegA;
 	frame->MaxParam = func->MaxParam;
-	frame->Func = func;
-	frame->InitRegS();
+#ifdef __vita__
+	// PARAM and PARAMI construct their own outgoing slots before CALL.
+	// All local registers and extra storage still start at zero.
+	frame->NumParam = 0;
+	auto first = reinterpret_cast<VM_UBYTE *>(frame->GetRegF());
+	auto end = reinterpret_cast<VM_UBYTE *>(frame) + func->StackSize;
+	assert(first <= end);
+	if (first < end) memset(first, 0, end - first);
+	if (frame->NumRegS)
+#endif
+		frame->InitRegS();
 	if (func->SpecialInits.Size())
 	{
 		func->InitExtra(frame->GetExtra());
@@ -463,7 +474,9 @@ VMFrame *VMFrameStack::Alloc(int size)
 		Blocks = block;
 	}
 	frame = (VMFrame *)block->FreeSpace;
+#ifndef __vita__
 	memset(frame, 0, size);
+#endif
 	frame->ParentFrame = parent;
 	block->FreeSpace += size;
 	block->LastFrame = frame;
@@ -570,11 +583,12 @@ int VMCall(VMFunction *func, VMValue *params, int numparams, VMReturn *results, 
 			}
 			else
 			{
-				VMCycles[0].Clock();
+				const bool measureStat = MeasureScriptStats();
+				if (measureStat) VMCycles[0].Clock();
 
 				auto sfunc = static_cast<VMScriptFunction *>(func);
 				int numret = sfunc->ScriptCall(sfunc, params, numparams, results, numresults);
-				VMCycles[0].Unclock();
+				if (measureStat) VMCycles[0].Unclock();
 				return numret;
 			}
 		}

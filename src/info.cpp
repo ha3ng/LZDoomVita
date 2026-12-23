@@ -67,6 +67,7 @@ extern void ClearStrifeTypes();
 TArray<PClassActor *> PClassActor::AllActorClasses;
 FRandom FState::pr_statetics("StateTics");
 
+#include "vita/vita_statclock.h"
 cycle_t ActionCycles;
 
 
@@ -142,7 +143,12 @@ void FState::CheckCallerType(AActor *self, AActor *stateowner)
 		{
 			ThrowAbortException(X_OTHER, "%s called without valid caller. %s expected", ActionFunc->PrintableName.GetChars(), cls->TypeName.GetChars());
 		}
+#ifdef __vita__
+		extern bool VitaMatches(const PClass *, const PClass *);
+		if (!(StateFlags & STF_DEHACKED) && !VitaMatches(check->GetClass(), cls))
+#else
 		if (!(StateFlags & STF_DEHACKED) && !check->IsKindOf(cls))
+#endif
 		{
 			ThrowAbortException(X_OTHER, "Invalid class %s in function call to %s. %s expected", check->GetClass()->TypeName.GetChars(), ActionFunc->PrintableName.GetChars(), cls->TypeName.GetChars());
 		}
@@ -150,12 +156,15 @@ void FState::CheckCallerType(AActor *self, AActor *stateowner)
 	
 	if (ActionFunc->ImplicitArgs >= 1)
 	{
-		auto argtypes = ActionFunc->Proto->ArgumentTypes;
+		const auto &argtypes = ActionFunc->Proto->ArgumentTypes;
 		
 		CheckType(self, argtypes[0]);
 		
 		if (ActionFunc->ImplicitArgs >= 2)
 		{
+#ifdef __vita__
+			if (stateowner == self && argtypes[0] == argtypes[1]) return;
+#endif
 			CheckType(stateowner, argtypes[1]);
 		}
 	}
@@ -167,7 +176,8 @@ bool FState::CallAction(AActor *self, AActor *stateowner, FStateParamInfo *info,
 {
 	if (ActionFunc != nullptr)
 	{
-		ActionCycles.Clock();
+		const bool measureStat = MeasureScriptStats();
+		if (measureStat) ActionCycles.Clock();
 
 		// If the function returns a state, store it at *stateret.
 		// If it doesn't return a state but stateret is non-nullptr, we need
@@ -194,7 +204,7 @@ bool FState::CallAction(AActor *self, AActor *stateowner, FStateParamInfo *info,
 
 			if (ActionFunc->DefaultArgs.Size() > 0)
 			{
-				auto defs = ActionFunc->DefaultArgs;
+				const auto &defs = ActionFunc->DefaultArgs;
 				auto index = actionParams.Reserve(defs.Size());
 				for (unsigned i = 0; i < defs.Size(); i++)
 				{
@@ -242,7 +252,7 @@ bool FState::CallAction(AActor *self, AActor *stateowner, FStateParamInfo *info,
 			throw;
 		}
 
-		ActionCycles.Unclock();
+		if (measureStat) ActionCycles.Unclock();
 		return true;
 	}
 	else
@@ -256,6 +266,12 @@ bool FState::CallAction(AActor *self, AActor *stateowner, FStateParamInfo *info,
 //
 //==========================================================================
 
+#ifdef __vita__
+// [Vita] The names are append-only while loading actor definitions. Disable
+// the index afterwards because DeHackEd can rename sprites in place.
+static TMap<uint32_t, int> vitaSpriteNames;
+static bool vitaIndexing;
+#endif
 int GetSpriteIndex(const char * spritename, bool add)
 {
 	static char lastsprite[5];
@@ -275,6 +291,20 @@ int GetSpriteIndex(const char * spritename, bool add)
 	}
 	strcpy(lastsprite, upper);
 
+#ifdef __vita__
+	if (vitaIndexing)
+	{
+		uint32_t key;
+		memcpy(&key, upper, 4);
+		if (auto hit = vitaSpriteNames.CheckKey(key)) return lastindex = *hit;
+		if (!add) return lastindex = -1;
+		spritedef_t temp = {};
+		memcpy(temp.name, upper, 5);
+		lastindex = sprites.Push(temp);
+		vitaSpriteNames.Insert(key, lastindex);
+		return lastindex;
+	}
+#endif
 	for (unsigned i = 0; i < sprites.Size (); ++i)
 	{
 		if (strcmp (sprites[i].name, upper) == 0)
@@ -397,7 +427,16 @@ void PClassActor::StaticInit()
 
 	if (!batchrun) Printf ("LoadActors: Load actor definitions.\n");
 	ClearStrifeTypes();
+#ifdef __vita__
+	vitaSpriteNames.Clear();
+	for (unsigned i=0; i<sprites.Size(); ++i) vitaSpriteNames.Insert(sprites[i].dwName, int(i));
+	vitaIndexing = true;
+#endif
 	LoadActors ();
+#ifdef __vita__
+	vitaIndexing = false;
+	vitaSpriteNames.Clear();
+#endif
 	LoadAltHudStuff();
 	InitBotStuff();
 

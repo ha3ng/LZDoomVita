@@ -3015,10 +3015,21 @@ static void AddToList(uint8_t *hitlist, FTextureID texid, int bitmask)
 		{
 			if (texid == anim->BasePic || (!anim->bDiscrete && anim->BasePic < texid && texid < anim->BasePic + anim->NumFrames))
 			{
+#ifdef __vita__
+				// Named ANIMDEFS frames can live anywhere in the texture table.
+				// Mark the IDs used by UpdateAnimations, not unrelated neighbors.
+				for (int i = 0; i < anim->NumFrames; ++i)
+				{
+					const auto pic = anim->bDiscrete ? anim->Frames[i].FramePic : anim->BasePic + i;
+					if (pic.isValid() && pic.GetIndex() < TexMan.NumTextures())
+						hitlist[pic.GetIndex()] |= (uint8_t)bitmask;
+				}
+#else
 				for (int i = anim->BasePic.GetIndex(); i < anim->BasePic.GetIndex() + anim->NumFrames; i++)
 				{
 					hitlist[i] |= (uint8_t)bitmask;
 				}
+#endif
 			}
 		}
 	};
@@ -3059,6 +3070,106 @@ static void AddToList(uint8_t *hitlist, FTextureID texid, int bitmask)
 	}
 }
 
+#ifdef __vita__
+#include "vita/vita_mapcache.h"
+#include "vita/vita_system.h"
+EXTERN_CVAR(Bool, vita_blastcache)
+VitaMapAssets VitaAssets;
+
+static void Vita_PlanMap(TMap<PClassActor *, bool> &roots)
+{
+	VitaAssets.frames.clear();
+	VitaAssets.sounds.clear();
+	if (!vita_blastcache) return;
+	const auto start = Vita_TimeUS();
+	const auto &actions = Vita_ActionTable();
+	std::unordered_map<void *, PClassActor *> actors;
+	for (auto cls : PClassActor::AllActorClasses)
+		if (cls) actors.emplace(cls, cls);
+
+	struct Node { PClassActor *cls; unsigned depth; };
+	std::vector<Node> todo;
+	std::unordered_set<PClassActor *> seen;
+	std::unordered_set<int> sounds;
+	std::unordered_set<unsigned> frames;
+	auto addSound = [&](int id)
+	{
+		if (id > 0 && sounds.size() < 2048 && sounds.insert(id).second)
+			VitaAssets.sounds.push_back(id);
+	};
+	auto add = [&](void *ptr, unsigned depth)
+	{
+		auto it = actors.find(ptr);
+		if (it == actors.end() || todo.size() >= 768) return;
+		auto cls = it->second;
+		// Follow static replacements only. GetReplacement invokes scripted
+		// event handlers, which could change the simulation during prefetch.
+		if (depth) for (int i = 0; i < 16 && cls->ActorInfo()->Replacement; ++i)
+			cls = cls->ActorInfo()->Replacement;
+		if (cls->Defaults && seen.insert(cls).second) todo.push_back({cls, depth});
+	};
+	TMap<PClassActor *, bool>::Iterator it(roots);
+	TMap<PClassActor *, bool>::Pair *pair;
+	while (it.NextPair(pair)) add(pair->Key, 0);
+	const unsigned rootCount = unsigned(todo.size());
+	unsigned states = 0, edges = 0;
+	std::unordered_map<VMFunction *, unsigned> visited;
+	auto visitAction = [&](auto &self, VMFunction *func, unsigned depth, unsigned calls) -> void
+	{
+		if (!func || calls > 4 || edges >= 32768) return;
+		auto found = actions.find(func);
+		if (found == actions.end()) return;
+		auto &mask = visited[func];
+		if (mask & (1u << calls)) return;
+		mask |= 1u << calls;
+		for (const auto &ref : found->second)
+		{
+			if (edges >= 32768) break;
+			++edges;
+			if (ref.sound) addSound(ref.sound);
+			else if (ref.helper) self(self, ref.helper, depth, calls+1);
+			else if (depth < 3) add(ref.actor, depth+1);
+		}
+	};
+	// Breadth first. Effects shared by several spawners are visited once.
+	for (unsigned n = 0; n < todo.size() && n < 768 && states < 48000; ++n)
+	{
+		const auto node = todo[n];
+		auto cls = node.cls;
+		auto def = GetDefaultByType(cls);
+		addSound(def->AttackSound); addSound(def->DeathSound);
+		addSound(def->SeeSound); addSound(def->PainSound);
+		addSound(def->ActiveSound); addSound(def->UseSound);
+		addSound(def->BounceSound); addSound(def->WallBounceSound); addSound(def->CrushPainSound);
+		if (node.depth < 3)
+		{
+			auto drop = cls->ActorInfo()->DropItems;
+			for (int i = 0; drop && i < 64; ++i, drop = drop->Next)
+				if (drop->Name != NAME_None) add(PClass::FindActor(drop->Name), node.depth+1);
+		}
+		for (unsigned i = 0; i < cls->GetStateCount() && states < 48000; ++i)
+		{
+			++states;
+			auto &st = cls->GetStates()[i];
+			if (st.sprite > SPR_NOCHANGE && frames.size() < 8192 &&
+				frames.insert((unsigned(st.sprite)<<8) | st.GetFrame()).second)
+				VitaAssets.frames.push_back({st.sprite, st.GetFrame()});
+			visitAction(visitAction, st.ActionFunc, node.depth, 0);
+		}
+		// A derived projectile can inherit its entire death sequence.
+		if (node.depth < 3 && todo.size() < 768 && cls->ParentClass != RUNTIME_CLASS(AActor))
+		{
+			auto parent = actors.find(cls->ParentClass);
+			if (parent != actors.end() && seen.insert(parent->second).second && parent->second->Defaults)
+				todo.push_back({parent->second, node.depth+1});
+		}
+	}
+	Vita_Log("map assets: roots=%u classes=%u states=%u refs=%u frames=%u sounds=%u ms=%.1f",
+		rootCount, unsigned(todo.size()), states, edges, unsigned(frames.size()), unsigned(sounds.size()),
+		(Vita_TimeUS()-start)*.001);
+}
+#endif
+
 static void P_PrecacheLevel()
 {
 	int i;
@@ -3067,7 +3178,13 @@ static void P_PrecacheLevel()
 	int cnt = TexMan.NumTextures();
 
 	if (demoplayback)
+	{
+#ifdef __vita__
+		VitaAssets.frames.clear();
+		VitaAssets.sounds.clear();
+#endif
 		return;
+	}
 
 	hitlist = new uint8_t[cnt];
 	memset(hitlist, 0, cnt);
@@ -3134,6 +3251,9 @@ static void P_PrecacheLevel()
 		if (tex.Exists()) AddToList(hitlist, tex, FTextureManager::HIT_Wall);
 	}
 
+#ifdef __vita__
+	Vita_PlanMap(actorhitlist);
+#endif
 	Renderer->Precache(hitlist, actorhitlist);
 
 	delete[] hitlist;

@@ -261,6 +261,12 @@ void PClass::StaticShutdown ()
 	}
 	ScriptUtil::Clear();
 	FunctionPtrList.Clear();
+#ifdef __vita__
+	extern void Vita_ClearActions();
+	Vita_ClearActions();
+	extern void Vita_ClearTypeMatches();
+	Vita_ClearTypeMatches();
+#endif
 	VMFunction::DeleteAll();
 
 	// Make a full garbage collection here so that all destroyed but uncollected higher level objects 

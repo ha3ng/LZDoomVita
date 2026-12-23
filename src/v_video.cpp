@@ -180,7 +180,12 @@ CVAR (Int, vid_defwidth, 1024, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
 CVAR (Int, vid_defheight, 768, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
 #endif
 CVAR (Int, vid_defbits, 8, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
+#ifdef __vita__
+// [Vita] The in-game option owns this preference.
+CVAR (Bool, vid_fps, false, CVAR_ARCHIVE | CVAR_GLOBALCONFIG)
+#else
 CVAR (Bool, vid_fps, false, 0)
+#endif
 CVAR (Bool, ticker, false, 0)
 CVAR (Int, vid_showpalette, 0, 0)
 

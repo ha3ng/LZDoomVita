@@ -54,6 +54,9 @@ const char *GetGitTime()
 
 const char *GetVersionString()
 {
+#ifdef __vita__
+	return "v" VITA_PORT_VERSION;
+#else
 	if (GetGitDescription()[0] == '\0')
 	{
 		return VERSIONSTR;
@@ -62,4 +65,5 @@ const char *GetVersionString()
 	{
 		return GIT_DESCRIPTION;
 	}
+#endif
 }

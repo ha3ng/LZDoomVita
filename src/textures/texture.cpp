@@ -47,6 +47,29 @@
 #include "textures/textures.h"
 #include "v_palette.h"
 #include "g_levellocals.h"
+#ifdef __vita__
+#include "resourcefiles/file_zip.h"
+#include "vita/vita_system.h"
+#include "vita/vita_pngcache.h"
+static VitaPngCache *pngHeaders;
+void Vita_TextureIndex(bool start)
+{
+	const char *path = VITA_DATA_DIR "cache/png-index.bin";
+	if (start)
+	{
+		delete pngHeaders;
+		pngHeaders = new VitaPngCache;
+		pngHeaders->Load(path);
+	}
+	else
+	{
+		bool ok = pngHeaders->Save(path, VITA_DATA_DIR "cache/png-index.tmp");
+		Vita_Log("PNG index: %u hits, %u new%s", pngHeaders->hits, pngHeaders->added, ok ? "" : " (save failed)");
+		delete pngHeaders;
+		pngHeaders = nullptr;
+	}
+}
+#endif
 
 typedef FTexture * (*CreateFunc)(FileReader & file, int lumpnum);
 
@@ -99,6 +122,24 @@ FTexture * FTexture::CreateTexture (int lumpnum, ETextureType usetype)
 
 	if (lumpnum == -1) return NULL;
 
+#ifdef __vita__
+	auto record = pngHeaders ? Wads.GetLumpRecord(lumpnum) : nullptr;
+	auto zip = record && usetype != ETextureType::Flat ? record->VitaAsZip() : nullptr;
+	if (zip)
+	{
+		unsigned length;
+		if (auto prefix = pngHeaders->Find(zip->CRC32, zip->LumpSize, length))
+		{
+			FileReader header;
+			header.OpenMemory(prefix, length);
+			if (auto tex = PNGTexture_TryCreate(header, lumpnum))
+			{
+				tex->UseType = usetype;
+				return tex;
+			}
+		}
+	}
+#endif
 	auto data = Wads.OpenLumpReader (lumpnum);
 
 	for(size_t i = 0; i < countof(CreateInfo); i++)
@@ -108,6 +149,23 @@ FTexture * FTexture::CreateTexture (int lumpnum, ETextureType usetype)
 			FTexture * tex = CreateInfo[i].TryCreate(data, lumpnum);
 			if (tex != NULL) 
 			{
+#ifdef __vita__
+				if (zip && CreateInfo[i].TryCreate == PNGTexture_TryCreate)
+				{
+					long n = data.Tell();
+					if (n >= 41 && n <= 4096)
+					{
+						if (auto buf = data.GetBuffer())
+							pngHeaders->Add(zip->CRC32, zip->LumpSize, (const unsigned char *)buf, n);
+						else
+						{
+							unsigned char prefix[4096];
+							if (data.Seek(0, FileReader::SeekSet)==0 && data.Read(prefix,n)==n)
+								pngHeaders->Add(zip->CRC32, zip->LumpSize, prefix,n);
+						}
+					}
+				}
+#endif
 				tex->UseType = usetype;
 				if (usetype == ETextureType::Flat) 
 				{

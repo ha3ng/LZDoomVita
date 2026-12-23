@@ -1722,6 +1722,15 @@ unsigned int SoundEngine::GetMSLength(FSoundID sound)
 		}
 	}
 
+#ifdef __vita__
+	// A random sound may ask for the longest of many clips. Avoid making
+	// every candidate resident in OpenAL just to answer a duration query.
+	if (!sfx->data.isValid() && !sfx->bLoadRAW && sfx->lumpnum >= 0 && !GSnd->IsNull())
+	{
+		unsigned ms;
+		if (VitaSndCache_LengthMS(VitaCacheKey(sfx->lumpnum), ms)) return ms;
+	}
+#endif
 	sfx = LoadSound(sfx);
 	if (sfx != NULL) return GSnd->GetMSLength(sfx->data);
 	else return 0;

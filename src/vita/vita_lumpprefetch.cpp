@@ -29,9 +29,11 @@
 #include "resourcefiles/resourcefile.h"
 #include "resourcefiles/file_zip.h"
 #include "w_zip.h"
+#include "m_png.h"
 #include "m_swap.h"
 #include "vita/vita_system.h"
 
+extern unsigned long long VitaTrimUS;
 CVAR(Bool, vita_asyncsprites, true, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
 
 namespace
@@ -50,11 +52,54 @@ struct Job
 	int size;
 };
 
+// The existing decoder uses a local zlib stream. Only raw rows cross
+// threads. Palette, transparency, translations and GL stay on the main thread.
+struct SpriteRows
+{
+	unsigned width = 0, height = 0, color = 0;
+	std::vector<uint8_t> pixels;
+};
+
+static unsigned ReadBE(const uint8_t *p)
+{
+	return unsigned(p[0])<<24 | unsigned(p[1])<<16 | unsigned(p[2])<<8 | p[3];
+}
+
+static SpriteRows DecodeSprite(const char *data, int size)
+{
+	SpriteRows rows;
+	auto p = reinterpret_cast<const uint8_t *>(data);
+	if (!p || size < 45 || memcmp(p, "\x89PNG\r\n\x1a\n", 8) ||
+		ReadBE(p+8) != 13 || memcmp(p+12, "IHDR", 4) || p[24] != 8 ||
+		(p[25] != 3 && p[25] != 6) || p[26] || p[27] || p[28]) return rows;
+	unsigned w = ReadBE(p+16), h = ReadBE(p+20);
+	if (!w || !h || w > 1024 || h > 1024) return rows;
+	unsigned pitch = w * (p[25] == 6 ? 4 : 1);
+	if (pitch*h > 512*1024) return rows;
+	for (unsigned pos = 33; pos <= unsigned(size)-12; )
+	{
+		unsigned len = ReadBE(p+pos);
+		if (len > unsigned(size)-pos-12) break;
+		if (memcmp(p+pos+4, "IDAT", 4)) { pos += len+12; continue; }
+		FileReader source;
+		if (!source.OpenMemory(p+pos+8, size-pos-8)) break;
+		rows.pixels.resize(pitch*h);
+		if (!M_ReadIDAT(source, rows.pixels.data(), w, h, pitch, 8, p[25], 0, len))
+			return SpriteRows();
+		rows.width = w;
+		rows.height = h;
+		rows.color = p[25];
+		break;
+	}
+	return rows;
+}
+
 struct Result
 {
 	int lump;
 	char *data;		// new[]'d, size bytes; null if the read failed
 	int dataPos;	// where the data starts in the file (zip)
+	SpriteRows rows;
 };
 
 enum State : uint8_t { Pending = 1, Failed = 2, InCache = 3 };
@@ -65,6 +110,9 @@ std::mutex Lock;
 std::condition_variable Wake;
 std::deque<Job> Jobs;
 std::vector<Result> Done;
+unsigned QueuedPixelBytes = 0;
+std::unordered_map<int, SpriteRows> ReadyRows;
+SceUID RenderThread = -1;
 std::thread Worker;
 bool Quit = false;
 
@@ -73,7 +121,7 @@ std::unordered_map<int, State> States;
 std::unordered_map<int, unsigned long long> PendingSince;
 std::deque<HeldLump> HeldList;
 long long HeldBytes = 0;
-int UploadBudget = 0;
+int UploadCount = 0, TrimCount = 0;
 bool IndexBuilt = false;
 std::unordered_map<uint64_t, std::vector<int>> SpriteSets;	// owner + first 4 chars -> lumps
 
@@ -81,7 +129,9 @@ const long long HeldMax = 12 * 1024 * 1024;		// data waiting to become textures
 const unsigned long long HoldUS = 5000000;		// let go of a lump 5 s after it arrived
 const unsigned long long GiveUpUS = 3000000;	// a read this late is done on the spot instead
 const int UploadsPerFrame = 6;					// new sprite textures created per frame
+int Uploads[UploadsPerFrame];
 const int SiblingMax = 48;
+const unsigned SpeculativeLimit = 64;
 
 // Worker thread only.
 std::unordered_map<std::string, SceUID> Files;
@@ -164,8 +214,12 @@ void WorkerMain()
 		}
 		int dataPos = 0;
 		char *data = Load(job, dataPos);
+		// Do not let decoded rows accumulate while the main thread loads a map.
+		SpriteRows rows = DecodeSprite(data, job.size);
 		std::lock_guard<std::mutex> lock(Lock);
-		Done.push_back({ job.lump, data, dataPos });
+		if (QueuedPixelBytes + rows.pixels.size() > 2*1024*1024) rows = SpriteRows();
+		QueuedPixelBytes += rows.pixels.size();
+		Done.push_back({ job.lump, data, dataPos, std::move(rows) });
 	}
 	for (auto &f : Files) if (f.second >= 0) sceIoClose(f.second);
 	Files.clear();
@@ -217,7 +271,7 @@ void BuildIndex()
 }
 
 // Returns false if the lump cannot be read in the background.
-bool Request(int lump)
+bool Request(int lump, bool visible = false)
 {
 	auto st = States.find(lump);
 	if (st != States.end()) return st->second != Failed;
@@ -231,7 +285,9 @@ bool Request(int lump)
 	PendingSince[lump] = Vita_TimeUS();
 	{
 		std::lock_guard<std::mutex> lock(Lock);
-		Jobs.push_back(std::move(job));
+		// Visible frames should not wait behind speculative animation reads.
+		if (visible) Jobs.push_front(std::move(job));
+		else Jobs.push_back(std::move(job));
 	}
 	Wake.notify_one();
 	return true;
@@ -242,15 +298,34 @@ void Release(const HeldLump &h)
 	FResourceLump *rl = Wads.GetLumpRecord(h.lump);
 	if (rl) rl->ReleaseCache();
 	HeldBytes -= h.size;
+	ReadyRows.erase(h.lump);
 	States.erase(h.lump);
 }
 
 }	// namespace
 
+unsigned VitaSpriteRowHits = 0;
+unsigned Vita_HeldSpriteKB() { return unsigned(HeldBytes / 1024); }
+unsigned Vita_PendingSprites() { return unsigned(PendingSince.size()); }
+bool Vita_CopySpriteRows(int lump, unsigned width, unsigned height, unsigned color, uint8_t *out, unsigned bytes)
+{
+	if (lump < 0 || sceKernelGetThreadId() != RenderThread) return false;
+	auto it = ReadyRows.find(lump);
+	if (it == ReadyRows.end()) return false;
+	const SpriteRows &rows = it->second;
+	if (rows.width != width || rows.height != height || rows.color != color || rows.pixels.size() != bytes)
+		return false;
+	memcpy(out, rows.pixels.data(), bytes);
+	++VitaSpriteRowHits;
+	return true;
+}
+
 void Vita_LumpPrefetchInit()
 {
 	if (Worker.joinable()) return;
 	Quit = false;
+	RenderThread = sceKernelGetThreadId();
+	if (vita_asyncsprites && !IndexBuilt) BuildIndex();
 	Worker = std::thread(WorkerMain);
 }
 
@@ -266,18 +341,21 @@ void Vita_LumpPrefetchShutdown()
 	Worker.join();
 	for (auto &r : Done) delete[] r.data;
 	Done.clear();
+	QueuedPixelBytes = 0;
+	ReadyRows.clear();
 }
 
 // Main thread, once per frame: hands finished reads to the lumps and lets
 // go of the ones held long enough.
 void Vita_LumpPrefetchTick()
 {
-	UploadBudget = UploadsPerFrame;
+	UploadCount = TrimCount = 0;
 	if (!Worker.joinable()) return;
 	std::vector<Result> done;
 	{
 		std::lock_guard<std::mutex> lock(Lock);
 		done.swap(Done);
+		QueuedPixelBytes = 0;
 	}
 	unsigned long long now = Vita_TimeUS();
 	for (auto &r : done)
@@ -304,8 +382,15 @@ void Vita_LumpPrefetchTick()
 		rl->Cache = r.data;
 		rl->RefCount = 1;				// ours; ReleaseCache frees it
 		States[r.lump] = InCache;
-		HeldList.push_back({ r.lump, now, rl->LumpSize });
-		HeldBytes += rl->LumpSize;
+		// Charge raw rows to the existing 12 MiB cap along with the source.
+		int held = rl->LumpSize;
+		if (!r.rows.pixels.empty())
+		{
+			held += int(r.rows.pixels.size());
+			ReadyRows[r.lump] = std::move(r.rows);
+		}
+		HeldList.push_back({ r.lump, now, held });
+		HeldBytes += held;
 	}
 	while (!HeldList.empty() && (now - HeldList.front().since > HoldUS || HeldBytes > HeldMax))
 	{
@@ -313,6 +398,9 @@ void Vita_LumpPrefetchTick()
 		HeldList.pop_front();
 	}
 	// A read that never comes back must not hide a sprite for good.
+	static unsigned long long nextCheck = 0;
+	if (now < nextCheck) return;
+	nextCheck = now + 100000;
 	for (auto it = PendingSince.begin(); it != PendingSince.end(); )
 	{
 		if (now - it->second > GiveUpUS)
@@ -334,11 +422,25 @@ bool Vita_LumpReady(int lump, bool isNewTexture)
 	if (rl == nullptr) return true;
 	if (rl->Cache != nullptr)
 	{
-		if (!isNewTexture) return true;
-		if (UploadBudget > 0) { UploadBudget--; return true; }
-		return false;	// enough new textures this frame
+		// TrimBorders decodes the image when the material is first made.
+		// Bound this separately: offscreen sprites never reach upload.
+		if (!isNewTexture)
+		{
+			// Permit one even in a busy frame so the queue can progress.
+			if (TrimCount >= UploadsPerFrame || (TrimCount && VitaTrimUS >= 2500)) return false;
+			++TrimCount;
+			return true;
+		}
+		// Multiple actors can share one pending texture before the draw list runs.
+		for (int i = 0; i < UploadCount; ++i) if (Uploads[i] == lump) return true;
+		if (UploadCount >= UploadsPerFrame) return false;
+		Uploads[UploadCount++] = lump;
+		return true;
 	}
-	if (!Request(lump)) return true;	// cannot be read here: read it on the spot
+	// Do not rescan up to 48 siblings for every actor while a read is pending.
+	auto state = States.find(lump);
+	if (state != States.end()) return state->second == Failed;
+	if (!Request(lump, true)) return true;	// cannot be read here: read it on the spot
 
 	// The rest of this sprite's frames will be wanted soon.
 	if (Wads.GetLumpNamespace(lump) == ns_sprites && HeldBytes < HeldMax / 2)
@@ -350,6 +452,7 @@ bool Vita_LumpReady(int lump, bool isNewTexture)
 			int n = 0;
 			for (int other : it->second)
 			{
+				if (PendingSince.size() >= SpeculativeLimit) break;
 				if (other == lump) continue;
 				FResourceLump *orl = Wads.GetLumpRecord(other);
 				if (orl->Cache != nullptr) continue;

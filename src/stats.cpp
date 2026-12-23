@@ -42,6 +42,9 @@
 #include "m_swap.h"
 #include "sbar.h"
 
+#ifdef __vita__
+int VitaActiveStats = 0;
+#endif
 FStat *FStat::FirstStat;
 
 FStat::FStat (const char *name)
@@ -85,6 +88,9 @@ void FStat::ToggleStat (const char *name)
 void FStat::ToggleStat ()
 {
 	m_Active = !m_Active;
+#ifdef __vita__
+	VitaActiveStats += m_Active ? 1 : -1;
+#endif
 }
 
 void FStat::PrintStat ()

@@ -550,6 +550,15 @@ bool AActor::SetState (FState *newstate, bool nofunction)
 		tics = GetTics(newstate);
 		renderflags = (renderflags & ~RF_FULLBRIGHT) | ActorRenderFlags::FromInt (newstate->GetFullbright());
 		newsprite = newstate->sprite;
+#ifdef __vita__
+		extern int VitaImpSprite;
+		if (newsprite == VitaImpSprite && newstate->GetFrame() == 3 &&
+			!stricmp(GetClass()->TypeName.GetChars(), "Imp"))
+		{
+			extern void Vita_ImpLeap();
+			Vita_ImpLeap();
+		}
+#endif
 		if (newsprite != SPR_FIXED)
 		{ // okay to change sprite and/or frame
 			if (!newstate->GetSameFrame())
@@ -3638,6 +3647,19 @@ void AActor::Tick ()
 			return;
 		}
 
+#ifdef __vita__
+		// A stationary non-interacting decoration still needs state actions,
+		// scroll reset and portal maintenance. Avoid movement and respawn
+		// work only when the remaining Tick path would leave it unchanged.
+		if (tics == -1 && (flags & MF_NOBLOCKMAP) && Vel.isZero() &&
+			!(flags7 & MF7_HANDLENODELAY) && !(flags5 & MF5_ALWAYSRESPAWN) &&
+			!(flags3 & MF3_ISMONSTER))
+		{
+			flags8 &= ~MF8_INSCROLLSEC;
+			UpdateRenderSectorList();
+			return;
+		}
+#endif
 		if (!Vel.isZero() || !(flags & MF_NOBLOCKMAP))
 		{
 			FLinkContext ctx;
@@ -3684,7 +3706,31 @@ void AActor::Tick ()
 			return;
 		}
 
-		if (effects & FX_ROCKET) 
+#ifdef __vita__
+		// Re-evaluate after inventory effects and time freeze on every tic.
+		// Keep CheckNoDelay, render links, state changes and respawn below.
+		if (tics == -1 && !player && !effects && !bglobal.botnum &&
+			!(flags & (MF_MISSILE | MF_SKULLFLY | MF_STEALTH)) &&
+			!(flags2 & (MF2_WINDTHRUST | MF2_BLASTED)) && !(flags4 & MF4_VFRICTION) &&
+			!(flags6 & MF6_TOUCHY) && !(flags8 & MF8_INSCROLLSEC) &&
+			!PoisonDurationReceived && Vel.isZero() && Z() == floorz &&
+			(!((flags & MF_CORPSE) || (flags6 & MF6_KILLED)) || (flags3 & MF3_CRASHED)) &&
+			Sector && Sector == floorsector && Sector->floorplane.fC() == 1 &&
+			Sector->e && !Sector->e->XFloor.ffloors.Size() &&
+			Sector->PortalBlocksMovement(sector_t::ceiling) &&
+			Sector->PortalBlocksMovement(sector_t::floor))
+		{
+			BlockingMobj = nullptr;
+			Blocking3DFloor = nullptr;
+			BlockingFloor = BlockingCeiling = nullptr;
+			flags4 &= ~MF4_SCROLLMOVE;
+			UpdateWaterLevel();
+			extern unsigned VitaRestTicks;
+			++VitaRestTicks;
+			goto vitaAdvanceState;
+		}
+#endif
+		if (effects & FX_ROCKET)
 		{
 			if (++smokecounter == 4)
 			{
@@ -3934,7 +3980,13 @@ void AActor::Tick ()
 		if ((flags & MF_SOLID) && !(flags & (MF_NOCLIP|MF_NOGRAVITY)) &&
 			!(flags & MF_NOBLOCKMAP) &&
 			Vel.Z <= 0 &&
-			floorz == Z())
+			floorz == Z()
+#ifdef __vita__
+			// A flat base floor cannot push actors unless a 3D floor overrides it.
+			&& (floorsector->floorplane.fC() < MaxSlopeSteepness ||
+				(floorsector->e && floorsector->e->XFloor.ffloors.Size()))
+#endif
+			)
 		{
 			secplane_t floorplane;
 
@@ -3986,7 +4038,18 @@ void AActor::Tick ()
 		Blocking3DFloor = nullptr;
 		BlockingFloor = nullptr;
 		BlockingCeiling = nullptr;
-		double oldfloorz = P_XYMovement (this, cumm);
+		double oldfloorz;
+#ifdef __vita__
+		// Match the zero-move return in P_XYMovement. Wind, skull impacts
+		// and moving floors must still run the full path.
+		if (Vel.isZero() && cumm.isZero() && !(flags2 & MF2_WINDTHRUST) && !(flags & MF_SKULLFLY))
+		{
+			flags4 &= ~MF4_SCROLLMOVE;
+			oldfloorz = floorz;
+		}
+		else
+#endif
+			oldfloorz = P_XYMovement (this, cumm);
 		if (ObjectFlags & OF_EuthanizeMe)
 		{ // actor was destroyed
 			return;
@@ -4091,7 +4154,10 @@ void AActor::Tick ()
 				return;		// actor was destroyed
 		}
 
-		CheckPortalTransition(true);
+#ifdef __vita__
+		if (!Sector->PortalBlocksMovement(sector_t::ceiling) || !Sector->PortalBlocksMovement(sector_t::floor))
+#endif
+			CheckPortalTransition(true);
 
 		UpdateWaterLevel ();
 
@@ -4114,6 +4180,9 @@ void AActor::Tick ()
 		}
 	}
 
+#ifdef __vita__
+vitaAdvanceState:
+#endif
 	assert (state != NULL);
 	if (state == NULL)
 	{
@@ -4139,6 +4208,11 @@ void AActor::Tick ()
 
 	if (tics == -1 || state->GetCanRaise())
 	{
+#ifdef __vita__
+		// Persistent non-monsters and spent effects never use the skill timer.
+		if (!(flags5 & MF5_ALWAYSRESPAWN) && (!(flags3 & MF3_ISMONSTER) ||
+			(flags2 & MF2_DORMANT) || (flags5 & MF5_NEVERRESPAWN))) return;
+#endif
 		int respawn_monsters = G_SkillProperty(SKILLP_Respawn);
 		// check for nightmare respawn
 		if (!(flags5 & MF5_ALWAYSRESPAWN))
@@ -4360,7 +4434,17 @@ void AActor::SplashCheck()
 bool AActor::UpdateWaterLevel(bool dosplash)
 {
 	int oldlevel = waterlevel;
-
+#ifdef __vita__
+	// Neither SplashCheck nor UpdateWaterLevel can find water here.
+	// Preserve player surfacing sounds and Boom's independent splash state.
+	if (!player && Sector && !(Sector->MoreFlags & SECMF_UNDERWATER) &&
+		!Sector->GetHeightSec() && Sector->e && !Sector->e->XFloor.ffloors.Size())
+	{
+		waterlevel = 0;
+		if (dosplash) boomwaterlevel = 0;
+		return false;
+	}
+#endif
 	if (dosplash) SplashCheck();
 
 	double fh = -FLT_MAX;

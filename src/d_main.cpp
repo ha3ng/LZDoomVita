@@ -78,6 +78,9 @@
 #include "vita/vita_system.h"
 #include "vita/vita_soundcache.h"
 #include "vita/vita_launcher.h"
+#include "vita/vita_framewindow.h"
+#include "vita/vita_frustum.h"
+#include <psp2/kernel/threadmgr.h>
 void Vita_BuildSoundCache();
 #else
 #define VITA_TRACE(...) ((void)0)
@@ -114,6 +117,46 @@ void Vita_BuildSoundCache();
 #include "swrenderer/r_swcolormaps.h"
 
 #ifdef __vita__
+// [Vita] Opt-in gameplay summaries without the per-draw and thinker probes.
+CVAR(Bool, vita_framestats, false, 0)
+static VitaFrameWindow vitaWindow;
+unsigned VitaCutDraws = 0, VitaPointerCalls = 0;
+unsigned VitaRestTicks = 0, VitaSortSprites = 0, VitaSharedTilt = 0;
+int VitaImpSprite = -1;
+static int vitaLeapUntil = -1;
+static unsigned vitaLeaps;
+static unsigned long long vitaLeapPeak;
+static VitaFrameWindow::SlowFrame vitaLeapSlow;
+void Vita_ImpLeap()
+{
+	if (!vita_framestats || !vitaWindow.armed) return;
+	++vitaLeaps;
+	vitaLeapUntil = level.time + 26;
+}
+void Vita_ResetFrameWindow() { vitaWindow.Reset(); vitaLeapUntil = -1; }
+struct VitaAssetPeak
+{
+	unsigned long long us = 0;
+	char name[48] = "-";
+};
+static VitaAssetPeak vitaPeaks[2];
+void Vita_NoteAsset(bool sound, unsigned long long us, const char *name)
+{
+	auto &peak = vitaPeaks[sound ? 1 : 0];
+	if (vita_framestats && vitaWindow.armed && us > peak.us)
+	{
+		peak.us = us;
+		snprintf(peak.name, sizeof(peak.name), "%s", name && *name ? name : "?");
+	}
+}
+extern unsigned VitaSpriteRowHits;
+extern unsigned VitaLiveActors, VitaStillActors, VitaCorpses;
+int Vita_ImpactCount();
+unsigned Vita_HeldSpriteKB();
+unsigned Vita_PendingSprites();
+extern unsigned long long VitaTrimUS;
+EXTERN_CVAR(Bool, r_ticstability)
+EXTERN_CVAR(Bool, cl_capfps)
 // [Vita] Log slow frames and slow loads to lzdoom.log (off by default).
 CUSTOM_CVAR(Bool, vita_hitchlog, false, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
 {
@@ -1098,11 +1141,21 @@ void D_DoomLoop ()
 	VITA_TRACE("D_DoomLoop: entering main loop");
 #ifdef __vita__
 	int vita_frames = 0;
+	VitaFrameClock frameClock;
+	// One title measurement per launch, after startup traces and the first swap.
+	unsigned titleFrames = 0;
+	unsigned long long titleUS = 0, titleSleep = 0;
+	int titleTicks = 0;
+	unsigned titleSamples = 0;
 #endif
 	for (;;)
 	{
 		try
 		{
+#ifdef __vita__
+			unsigned long long slept = 0;
+			const int previousTic = gametic;
+#endif
 			// frame syncronous IO operations
 			if (gametic > lasttic)
 			{
@@ -1149,12 +1202,115 @@ void D_DoomLoop ()
 #endif
 #ifdef __vita__
 			Vita_WaitForGPU();	// the GPU drew the last frame while the tics ran
+			const auto vitaWait = VitaProfSwap.us;
+			// Start each draw after accounting for this frame's variable tic
+			// work and GPU wait. Sleeping before tics would compound both.
+			// Pace the 2D title independently of interpolation, including
+			// its menu overlay. A 3D TITLEMAP keeps normal world timing.
+			const bool titlePage = gamestate == GS_DEMOSCREEN && !pauseext;
+			const bool paceWorld = r_ticstability && !r_NoInterpolate &&
+				((gamestate == GS_LEVEL && menuactive == MENU_Off) || gamestate == GS_TITLELEVEL);
+			if ((titlePage || paceWorld) && !paused && !singletics && !cl_capfps)
+			{
+				auto now = Vita_TimeUS();
+				auto delay = frameClock.Delay(now);
+				if (delay)
+				{
+					sceKernelDelayThread((unsigned)delay);
+					auto wake = Vita_TimeUS();
+					slept = wake - now;
+					now = wake;
+				}
+				frameClock.Start(now);
+			}
+			else frameClock = VitaFrameClock();
 			unsigned long long vitaDraw = Vita_TimeUS();
 #endif
 			D_Display ();
 #ifdef __vita__
 			VitaProfDraw.us += Vita_TimeUS() - vitaDraw;
+			const auto vitaSwap = VitaProfSwap.us - vitaWait;
+			const auto vitaTicksUS = VitaProfTics.us;
+			const auto vitaDrawUS = VitaProfDraw.us;
+			// Snapshot counters before Vita_FrameDone clears the per-frame data.
+			const auto sounds = VitaProfSound;
+			const auto textures = VitaProfTexture;
+			const auto spawns = VitaActorsSpawned;
+			const auto trimUS = VitaTrimUS;
+			const auto rowHits = VitaSpriteRowHits;
+			const int translucent = VitaProfTranslItems;
+			VitaTrimUS = VitaSpriteRowHits = 0;
 			Vita_FrameDone();
+			if (titleSamples < 4)
+			{
+				if (vita_frames < 4 || !titlePage || paused || singletics)
+				{
+					titleFrames = titleTicks = 0;
+					titleUS = titleSleep = 0;
+				}
+				else if (titleFrames++ != 0)
+				{
+					titleUS += VitaLastFrameUS;
+					titleSleep += slept;
+					titleTicks += gametic - previousTic;
+					if (titleFrames == 121 && titleUS)
+					{
+						Vita_Log("title perf n=120 fps=%.2f logicHz=%.2f pace=%.2fms cl_capfps=%d",
+							120e6 / titleUS, titleTicks * 1e6 / titleUS, titleSleep / 120000., int(cl_capfps));
+						++titleSamples;
+						titleFrames = 1;
+						titleTicks = 0;
+						titleUS = titleSleep = 0;
+					}
+				}
+			}
+			if (!vitaWindow.armed || !vita_framestats)
+			{
+				VitaCulled = {};
+				VitaCutDraws = VitaPointerCalls = 0;
+				VitaRestTicks = VitaSortSprites = VitaSharedTilt = 0;
+				vitaPeaks[0] = vitaPeaks[1] = VitaAssetPeak{};
+				vitaLeaps = 0;
+				vitaLeapPeak = 0;
+				vitaLeapSlow = {};
+			}
+			else if (level.time <= vitaLeapUntil && VitaLastFrameUS > vitaLeapPeak)
+			{
+				vitaLeapPeak = VitaLastFrameUS;
+				vitaLeapSlow = {vitaTicksUS, vitaDrawUS > vitaSwap ? vitaDrawUS-vitaSwap : 0,
+					vitaWait, trimUS, textures.us, sounds.us, int(gametic-previousTic), int(spawns)};
+			}
+			if (!vita_framestats || gamestate != GS_LEVEL || paused || menuactive != MENU_Off)
+			{
+				if (vitaWindow.armed) Vita_ResetFrameWindow();
+			}
+			else if (vitaWindow.Add(VitaLastFrameUS, vitaTicksUS, vitaDrawUS, vitaWait, vitaSwap, slept, gametic - previousTic,
+				spawns, trimUS, textures.us, sounds.us, rowHits, translucent, textures.count, sounds.count))
+			{
+				if (vitaLeapPeak)
+					Vita_Log("imp leap: starts=%u peak=%.2f tics=%.2f draw=%.2f wait=%.2f trim=%.2f tex=%.2f snd=%.2f spawn=%d",
+						vitaLeaps, vitaLeapPeak*.001, vitaLeapSlow.logic*.001, vitaLeapSlow.render*.001,
+						vitaLeapSlow.gpu*.001, vitaLeapSlow.trim*.001, vitaLeapSlow.texture*.001,
+						vitaLeapSlow.sound*.001, vitaLeapSlow.spawn);
+				const double scale = 0.001 / VitaFrameWindow::Size;
+				Vita_Log("perf n=%u fps=%.2f mean=%.2fms p95=%.2fms over16.67=%u tics=%.2f draw=%.2f wait=%.2f swap=%.2f hitchlog=%d pace=%.2f max=%.2f over33=%u zeroTic=%u zeroMean=%.2f multiTic=%u paced=%d rowHits=%u worst[tics=%.2f draw=%.2f wait=%.2f ticks=%d spawn=%d trim=%.2f tex=%.2f snd=%.2f] trend[uptime=%u mapTic=%d actors=%u still=%u corpses=%u impacts=%d translucent=%.1f spawned=%u textures=%u sounds=%u allocKB=%u spriteKB=%u pending=%u] culled[sprites=%u walls=%u decals=%u] peak[tex=%.2f:%s snd=%.2f:%s] fast[rest=%u sort=%u tilt=%u cuts=%u vmPtr=%u]",
+					vitaWindow.count, vitaWindow.count * 1e6 / vitaWindow.total,
+					vitaWindow.total * scale, vitaWindow.P95() * 0.001, vitaWindow.over,
+					vitaWindow.tics * scale, vitaWindow.draw * scale, vitaWindow.wait * scale,
+					vitaWindow.swap * scale, int(VitaProfEnabled),
+					vitaWindow.sleep * scale, vitaWindow.worst * 0.001, vitaWindow.over33, vitaWindow.idle,
+					vitaWindow.idle ? 0.001 * vitaWindow.idleUS / vitaWindow.idle : 0., vitaWindow.multi, int(frameClock.due != 0),
+					vitaWindow.rowHits, vitaWindow.slow.logic*.001, vitaWindow.slow.render*.001, vitaWindow.slow.gpu*.001,
+					vitaWindow.slow.ticks, vitaWindow.slow.spawn, vitaWindow.slow.trim*.001,
+					vitaWindow.slow.texture*.001, vitaWindow.slow.sound*.001,
+					unsigned(Vita_TimeUS()/1000000), int(level.time), VitaLiveActors, VitaStillActors,
+					VitaCorpses, Vita_ImpactCount(), double(vitaWindow.translucent) / VitaFrameWindow::Size,
+					vitaWindow.spawned, vitaWindow.textures, vitaWindow.sounds, unsigned(GC::AllocBytes / 1024),
+					Vita_HeldSpriteKB(), Vita_PendingSprites(), VitaCulled.sprites, VitaCulled.walls, VitaCulled.decals,
+					vitaPeaks[0].us*.001, vitaPeaks[0].name, vitaPeaks[1].us*.001, vitaPeaks[1].name,
+					VitaRestTicks, VitaSortSprites, VitaSharedTilt, VitaCutDraws, VitaPointerCalls);
+				vitaWindow.Reset();
+			}
 			if (soundEngine) soundEngine->VitaPrefetchTick();
 			Vita_LumpPrefetchTick();
 			if (VitaTexMemoryLow)
@@ -1417,6 +1573,9 @@ void D_DoAdvanceDemo (void)
 	// [RH] If you want something more dynamic for your title, create a map
 	// and name it TITLEMAP. That map will be loaded and used as the title.
 
+#ifdef __vita__
+	const auto titleCheck = Vita_TimeUS();
+#endif
 	if (P_CheckMapData("TITLEMAP"))
 	{
 		G_InitNew ("TITLEMAP", true);
@@ -1468,6 +1627,9 @@ void D_DoAdvanceDemo (void)
 		gamestate = GS_DEMOSCREEN;
 		pagename = gameinfo.TitlePage;
 		pagetic = (int)(gameinfo.titleTime * TICRATE);
+#ifdef __vita__
+		VITA_TRACE("title: before music, map check and setup %.1f ms", (Vita_TimeUS() - titleCheck) / 1000.);
+#endif
 		S_ChangeMusic (gameinfo.titleMusic, gameinfo.titleOrder, false);
 		demosequence = 3;
 		pagecount = 0;
@@ -2777,7 +2939,14 @@ static int D_DoomMain_Internal (void)
 		S_ParseMusInfo();
 
 		if (!batchrun) Printf ("Texman.Init: Init texture manager.\n");
+#ifdef __vita__
+		void Vita_TextureIndex(bool);
+		Vita_TextureIndex(true);
+#endif
 		TexMan.Init();
+#ifdef __vita__
+		Vita_TextureIndex(false);
+#endif
 		C_InitConback();
 
 		FixUnityStatusBar();

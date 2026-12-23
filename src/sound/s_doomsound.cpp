@@ -48,6 +48,10 @@
 #include "s_sound.h"
 #include "s_sndseq.h"
 #include "s_playlist.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#include "vita/vita_mapcache.h"
+#endif
 #include "c_dispatch.h"
 #include "m_random.h"
 #include "w_wad.h"
@@ -66,6 +70,10 @@
 #include "vm.h"
 #include "g_game.h"
 #include "s_music.h"
+
+#ifdef __vita__
+EXTERN_CVAR(Bool, vita_blastcache)
+#endif
 
 // PUBLIC DATA DEFINITIONS -------------------------------------------------
 
@@ -265,6 +273,65 @@ void S_PrecacheLevel()
 		{
 			soundEngine->MarkUsed(snd);
 		}
+#ifdef __vita__
+		static FString previousMap;
+		const bool reuse = previousMap.IsNotEmpty() && previousMap == level.MapName;
+		previousMap = level.MapName;
+		if (vita_blastcache && !GSnd->IsNull())
+		{
+			const auto start = Vita_TimeUS();
+			const int before = VitaProfSound.count;
+			auto &sounds = soundEngine->GetSounds();
+			unsigned kept = 0, attempts = 0, sourceBytes = 0;
+			if (reuse)
+			{
+				for (unsigned i = 1; i < sounds.Size() && kept < 96; ++i)
+				{
+					auto &s = sounds[i];
+					if (!s.bUsed && s.data.isValid() && s.link == sfxinfo_t::NO_LINK && s.lumpnum >= 0)
+					{
+						soundEngine->MarkUsed(i);
+						++kept;
+					}
+				}
+			}
+			// Expand aliases and random groups in declaration order. A visited
+			// set handles shared leaves and cycles without selecting a variant.
+			std::vector<unsigned char> seen(sounds.Size(), 0);
+			std::vector<unsigned> leaves;
+			auto visit = [&](auto &self, unsigned id, unsigned depth) -> void
+			{
+				if (!id || id >= sounds.Size() || depth > 16 || seen[id]) return;
+				seen[id] = 1;
+				auto &s = sounds[id];
+				if (s.bTentative || !s.UserData.Size() || (s.UserData[0] & SND_PlayerReserve)) return;
+				if (s.bRandomHeader)
+				{
+					if (s.link == sfxinfo_t::NO_LINK) return;
+					for (auto child : soundEngine->ResolveRandomSound(&s)->Choices)
+						self(self, child, depth+1);
+				}
+				else if (s.link != sfxinfo_t::NO_LINK) self(self, s.link, depth+1);
+				else if (s.lumpnum >= 0 && s.lumpnum < Wads.GetNumLumps()) leaves.push_back(id);
+			};
+			for (int id : VitaAssets.sounds) visit(visit, unsigned(id), 0);
+			for (auto id : leaves)
+			{
+				auto &s = sounds[id];
+				if (s.bUsed) continue;
+				if (s.data.isValid()) { soundEngine->MarkUsed(id); continue; }
+				if (attempts >= 48 || Vita_TimeUS()-start >= 900000) break;
+				const int bytes = Wads.LumpLength(s.lumpnum);
+				if (bytes <= 0 || bytes > 256*1024 || sourceBytes + bytes > 2u*1024*1024) continue;
+				sourceBytes += bytes;
+				++attempts;
+				soundEngine->CacheSound(int(id));
+			}
+			Vita_Log("map audio: leaves=%u kept=%u attempts=%u sourceKB=%u loads=%d ms=%.1f",
+				unsigned(leaves.size()), kept, attempts, sourceBytes/1024, VitaProfSound.count-before,
+				(Vita_TimeUS()-start)*.001);
+		}
+#endif
 		soundEngine->CacheMarkedSounds();
 	}
 }

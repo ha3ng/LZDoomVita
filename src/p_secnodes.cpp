@@ -384,6 +384,14 @@ portnode_t *P_AddPortalnode(FLinePortal *s, AActor *thing, portnode_t *nextnode)
 
 void AActor::UpdateRenderSectorList()
 {
+#ifdef __vita__
+	// Ordinary Doom sectors have no portal lists to rebuild. Test the
+	// current sector each tick, since portals can change without movement.
+	if (!PortalBlockmap.containsLines && !touching_lineportallist &&
+		!touching_sectorportallist && Sector &&
+		Sector->PortalBlocksMovement(sector_t::ceiling) &&
+		Sector->PortalBlocksMovement(sector_t::floor)) return;
+#endif
 	static const double SPRITE_SPACE = 64.;
 	if (Pos() != OldRenderPos && !(flags & MF_NOSECTOR))
 	{

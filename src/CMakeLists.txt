@@ -1369,6 +1369,9 @@ if( VITA )
 	# [Vita] Times the main thread's memory card reads for "Log slow frames" (vita_glprof.cpp).
 	set( CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--wrap=sceIoRead" )
 
+	# [Vita] Keep version changes local to the files that use them.
+	set_source_files_properties(vita/vita_launcher.cpp vita/vita_system.cpp gitinfo.cpp
+		PROPERTIES COMPILE_DEFINITIONS "VITA_PORT_VERSION=\"${VITA_PORT_VERSION}\"")
 	set( VITA_APP_NAME "LZDoom" )
 	set( VITA_TITLEID "LZDM00001" )
 	# APP_VER must be ##.##: 0.1.0 -> 00.10, 1.2.3 -> 01.23
@@ -1399,7 +1402,8 @@ if( VITA )
 		FILE ${ZDOOM_OUTPUT_DIR}/lights.pk3 lights.pk3
 		FILE ${ZDOOM_OUTPUT_DIR}/game_support.pk3 game_support.pk3
 		FILE ${CMAKE_CURRENT_SOURCE_DIR}/vita/vita_defaults.cfg vita_defaults.cfg
-		FILE ${CMAKE_SOURCE_DIR}/wadsrc/static/vga-rom-font.16 launcher_font.bin
+		FILE ${CMAKE_CURRENT_SOURCE_DIR}/vita/launcher_font.bin launcher_font.bin
+		FILE ${CMAKE_CURRENT_SOURCE_DIR}/vita/Pretendard-LICENSE.txt Pretendard-LICENSE.txt
 	)
 	add_dependencies( lzdoom.vpk-vpk lzdoom_pk3 brightmaps_pk3 lights_pk3 game_support_pk3 )
 endif( VITA )

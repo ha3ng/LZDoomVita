@@ -107,7 +107,6 @@ void Vita_Trace(const char *fmt, ...)
 	fflush(stdout);
 }
 
-static void UpdateHeapPeak();
 bool VitaProfEnabled = false;
 bool VitaTexMemoryLow = false;
 unsigned long long VitaLastFrameUS = 0;
@@ -130,6 +129,11 @@ void Vita_ProfItem(VitaProfCounter &c, unsigned long long startUS, const char *k
 	unsigned long long us = Vita_TimeUS() - startUS;
 	c.us += us;
 	c.count++;
+	if (us >= 2000 && (&c == &VitaProfSound || &c == &VitaProfTexture))
+	{
+		extern void Vita_NoteAsset(bool, unsigned long long, const char *);
+		Vita_NoteAsset(&c == &VitaProfSound, us, name);
+	}
 	if (!VitaProfEnabled) return;
 	if (&c == &VitaProfTexture && name)
 	{
@@ -156,13 +160,13 @@ void Vita_FrameDone()
 	unsigned long long frame = last ? now - last : 0;
 	last = now;
 	VitaLastFrameUS = frame;
+	// mallinfo walks tens of thousands of free blocks on modded maps.
+	// Sample at level boundaries, or explicitly during hitch profiling.
 	static unsigned long long lastPeakCheck = 0;
-	if (now - lastPeakCheck > 2000000ull)	// heap peak, every 2 s
+	if (VitaProfEnabled && now - lastPeakCheck > 10000000ull)
 	{
 		lastPeakCheck = now;
-		UpdateHeapPeak();
-		static int logTicks = 0;
-		if (VitaProfEnabled && ++logTicks % 5 == 0) Vita_LogMemory("playing");	// every 10 s
+		Vita_LogMemory("playing");
 	}
 	bool vitaHitch = VitaProfEnabled && frame >= 50000 && VitaProfLines < VitaProfMaxLines;
 	if (vitaHitch)
@@ -206,12 +210,6 @@ static double MB(size_t bytes) { return bytes / (1024.0 * 1024.0); }
 
 static size_t VitaHeapPeak = 0;
 
-static void UpdateHeapPeak()
-{
-	struct mallinfo mi = mallinfo();
-	if ((size_t)mi.uordblks > VitaHeapPeak) VitaHeapPeak = mi.uordblks;
-}
-
 void Vita_LogMemory(const char *when)
 {
 	// Only the engine heap is measured. vglMemFree() walks vitaGL's memory
@@ -219,12 +217,12 @@ void Vita_LogMemory(const char *when)
 	// textures in them; called at the end of a level's texture precache
 	// (when that thread is busiest) it crashed the game. Pool sizes are fixed
 	// at start-up and safe to read.
-	UpdateHeapPeak();
 	struct mallinfo mi = mallinfo();
+	if ((size_t)mi.uordblks > VitaHeapPeak) VitaHeapPeak = mi.uordblks;
 	// arena: taken from the heap so far; free: holes inside it; top: the
 	// unbroken free space at its end (a big block can only come from there
 	// or a hole as large).
-	Vita_Log("Memory (%s): heap used %.1f (peak %.1f) of %.1f MB, arena %.1f, free %.1f in %d holes, top %.1f; GPU pools VRAM %.1f, RAM %.1f, phycont %.1f MB",
+	Vita_Log("Memory (%s): heap used %.1f (sampled peak %.1f) of %.1f MB, arena %.1f, free %.1f in %d holes, top %.1f; GPU pools VRAM %.1f, RAM %.1f, phycont %.1f MB",
 		when, MB(mi.uordblks), MB(VitaHeapPeak), MB(_newlib_heap_size_user),
 		MB(mi.arena), MB(mi.fordblks), (int)mi.ordblks, MB(mi.keepcost),
 		MB(vglMemTotal(VGL_MEM_VRAM)), MB(vglMemTotal(VGL_MEM_RAM)), MB(vglMemTotal(VGL_MEM_PHYCONT)));
@@ -374,6 +372,7 @@ void Vita_Init(int &argc, char **&argv)
 	MakeDir("ux0:data");
 	MakeDir(VITA_DATA_DIR);
 	MakeDir(VITA_DATA_DIR "mods");
+	MakeDir(VITA_DATA_DIR "cache");
 
 	// There is no console to print to; keep the engine's output in a log.
 	// Truncate once, then open both streams in append mode: with two separate

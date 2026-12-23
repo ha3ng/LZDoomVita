@@ -64,6 +64,9 @@
 #include "a_sharedglobal.h"
 #include "backend/vmbuilder.h"
 #include "stats.h"
+#ifdef __vita__
+#include "vita/vita_system.h"
+#endif
 #include "info.h"
 #include "thingdef.h"
 
@@ -473,13 +476,26 @@ void LoadActors()
 
 	InitThingdef();
 	FScriptPosition::StrictErrors = true;
+#ifdef __vita__
+	auto zs = Vita_TimeUS();
+#endif
 	ParseScripts();
+#ifdef __vita__
+	auto decorate = Vita_TimeUS();
+#endif
 
 	FScriptPosition::StrictErrors = false;
 	ParseAllDecorate();
 	SynthesizeFlagFields();
 
+#ifdef __vita__
+	auto build = Vita_TimeUS();
+#endif
 	FunctionBuildList.Build();
+#ifdef __vita__
+	Vita_Log("Scripts (ms): ZScript %.1f DECORATE+flags %.1f build %.1f",
+		(decorate-zs)/1000., (build-decorate)/1000., (Vita_TimeUS()-build)/1000.);
+#endif
 
 	if (FScriptPosition::ErrorCounter > 0)
 	{

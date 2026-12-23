@@ -610,6 +610,8 @@ TMap<FName, ProfileInfo> Profiles;
 static double VitaEffectsMS = 0, VitaLightsMS = 0;
 static int VitaThinkCount = 0;
 int VitaActorsSpawned = 0;
+unsigned VitaLiveActors = 0, VitaStillActors = 0, VitaCorpses = 0;
+EXTERN_CVAR(Bool, vita_framestats)
 
 void Vita_ThinkerProfileFrame(bool report)
 {
@@ -668,10 +670,23 @@ void DThinker::RunThinkers ()
 	auto recreateLights = [=]()
 	{
 		auto it = TThinkerIterator<AActor>();
+#ifdef __vita__
+		// Reuse the existing traversal. No additional list walk or allocations.
+		const bool sample = vita_framestats && (level.time % TICRATE == 0 || !VitaLiveActors);
+		if (sample) VitaLiveActors = VitaStillActors = VitaCorpses = 0;
+#endif
 
 		// Set dynamic lights at the end of the tick, so that this catches all changes being made through the last frame.
 		while (auto ac = it.Next())
 		{
+#ifdef __vita__
+			if (sample)
+			{
+				++VitaLiveActors;
+				if (ac->tics == -1 && ac->Vel.isZero()) ++VitaStillActors;
+				if (ac->flags & MF_CORPSE) ++VitaCorpses;
+			}
+#endif
 			if (ac->flags8 & MF8_RECREATELIGHTS && Renderer != nullptr)
 			{
 				ac->flags8 &= ~MF8_RECREATELIGHTS;
@@ -679,14 +694,14 @@ void DThinker::RunThinkers ()
 			}
 			// This was merged from P_RunEffects to eliminate the costly duplicate ThinkerIterator loop.
 			// [RH] Run particle effects
-			if (players[consoleplayer].camera != nullptr && !level.isFrozen())
+			if ((ac->effects || ac->fountaincolor) && players[consoleplayer].camera != nullptr && !level.isFrozen())
 			{
-				int pnum = players[consoleplayer].camera->Sector->Index() * level.sectors.Size();
-				if ((ac->effects || ac->fountaincolor))
+				if (level.rejectmatrix.Size() == 0) P_RunEffect(ac, ac->effects);
+				else
 				{
 					// Only run the effect if the actor is potentially visible
-					int rnum = pnum + ac->Sector->Index();
-					if (level.rejectmatrix.Size() == 0 || !(level.rejectmatrix[rnum>>3] & (1 << (rnum & 7))))
+					unsigned rnum = players[consoleplayer].camera->Sector->Index() * level.sectors.Size() + ac->Sector->Index();
+					if (!(level.rejectmatrix[rnum>>3] & (1 << (rnum & 7))))
 						P_RunEffect(ac, ac->effects);
 				}
 			}
@@ -1049,6 +1064,27 @@ void FThinkerIterator::Reinit ()
 //
 //==========================================================================
 
+#ifdef __vita__
+// The interpolation and effects passes ask the same ancestry question
+// twice per tic. Class hierarchies are immutable during play.
+struct VitaTypeMatch
+{
+	const PClass *type, *base;
+	bool matches;
+};
+static VitaTypeMatch vitaTypes[256];
+void Vita_ClearTypeMatches() { memset(vitaTypes, 0, sizeof(vitaTypes)); }
+
+bool VitaMatches(const PClass *type, const PClass *base)
+{
+	const uintptr_t key = (uintptr_t(type) >> 3) ^ (uintptr_t(type) >> 11) ^ (uintptr_t(base) >> 4);
+	auto &entry = vitaTypes[key & 255];
+	if (entry.type != type || entry.base != base)
+		entry = {type, base, base->IsAncestorOf(type)};
+	return entry.matches;
+}
+#endif
+
 DThinker *FThinkerIterator::Next (bool exact)
 {
 	if (m_ParentType == NULL)
@@ -1069,7 +1105,11 @@ DThinker *FThinkerIterator::Next (bool exact)
 					{
 						if (thinker->IsA(m_ParentType)) return thinker;
 					}
+#ifdef __vita__
+					else if (VitaMatches(thinker->GetClass(), m_ParentType))
+#else
 					else if (thinker->IsKindOf(m_ParentType))
+#endif
 					{
 						return thinker;
 					}

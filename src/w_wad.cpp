@@ -234,6 +234,20 @@ void FWadCollection::AddFile (const char *filename, FileReader *wadr)
 	}
 	else wadreader = std::move(*wadr);
 
+#ifdef __vita__
+	// [Vita] The small bundled PK3s supply hundreds of script includes.
+	// Read each archive once instead of seeking for each local header and body.
+	if (!isdir && !wadr && !strncmp(filename, "app0:/", 6) && wadreader.GetLength() > 0 &&
+		wadreader.GetLength() <= 2*1024*1024 && strstr(filename, ".pk3"))
+	{
+		FileReader memory;
+		if (memory.OpenMemoryArray([&](TArray<uint8_t> &out) {
+			out.Resize(wadreader.GetLength());
+			return wadreader.Read(out.Data(), out.Size()) == (long)out.Size();
+		})) wadreader = std::move(memory);
+		else wadreader.Seek(0, FileReader::SeekSet);
+	}
+#endif
 	if (!batchrun) Printf (" adding %s", filename);
 	startlump = NumLumps;
 

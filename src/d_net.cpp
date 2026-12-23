@@ -153,6 +153,9 @@ int		mastertics;
 
 static int 	entertic;
 static int	oldentertics;
+#ifdef __vita__
+static bool vitaDrainingTics = false;
+#endif
 
 extern	bool	 advancedemo;
 
@@ -357,6 +360,9 @@ void Net_ClearBuffers ()
 	}
 
 	oldentertics = entertic;
+#ifdef __vita__
+	vitaDrainingTics = false;
+#endif
 	gametic = 0;
 	maketic = 0;
 
@@ -1829,6 +1835,13 @@ void D_QuitNetGame (void)
 
 CVAR(Bool, r_ticstability, true, CVAR_ARCHIVE | CVAR_GLOBALCONFIG)
 
+#ifdef __vita__
+// The Vita loop schedules frame starts. Never spin for a previous tic's
+// duration on an interpolation frame, especially after a load or stall.
+static inline void TicStabilityWait() {}
+static inline void TicStabilityBegin() {}
+static inline void TicStabilityEnd() {}
+#else
 static uint64_t stabilityticduration = 0;
 static uint64_t stabilitystarttime = 0;
 
@@ -1861,6 +1874,7 @@ static void TicStabilityEnd()
 	uint64_t stabilityendtime = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 	stabilityticduration = std::min(stabilityendtime - stabilitystarttime, (uint64_t)1'000'000);
 }
+#endif
 
 //
 // TryRunTics
@@ -1879,6 +1893,12 @@ void TryRunTics (void)
 	if (pauseext) 
 		r_NoInterpolate = true;
 	bool doWait = cl_capfps || r_NoInterpolate /*|| netgame*/;
+#ifdef __vita__
+	// A title page has no interpolated world. Waiting here locks its
+	// redraws to 35 Hz. NetUpdate still releases commands at TICRATE.
+	if (gamestate == GS_DEMOSCREEN && !pauseext && !paused && !cl_capfps)
+		doWait = false;
+#endif
 
 	// get real tics
 	if (doWait)
@@ -1927,6 +1947,20 @@ void TryRunTics (void)
 	else
 		counts = availabletics;
 	
+#ifdef __vita__
+	// A long first-use stall can leave many queued ticks. Render between
+	// pairs instead of chaining every explosion simulation into one frame.
+	// Unprocessed commands remain in nettics and are drained on later frames.
+	if ((counts > 2 || vitaDrainingTics) && !netgame && !demoplayback && !demorecording &&
+		gamestate == GS_LEVEL && !doWait && ticdup == 1 && r_ticstability)
+	{
+		// The normal scheduler intentionally leaves one buffered tic. Drain
+		// our own backlog fully so a hitch cannot add permanent input lag.
+		counts = availabletics > 2 ? 2 : availabletics;
+		vitaDrainingTics = availabletics > 2;
+	}
+	else vitaDrainingTics = false;
+#endif
 	// Uncapped framerate needs seprate checks
 	if (counts == 0 && !doWait)
 	{

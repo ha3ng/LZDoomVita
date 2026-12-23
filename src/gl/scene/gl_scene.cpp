@@ -60,6 +60,10 @@
 #include "gl/models/gl_models.h"
 #ifdef __vita__
 #include "vita/vita_system.h"
+#include "vita/vita_frustum.h"
+VitaSpriteFrustum VitaSpriteView;
+VitaCullCounts VitaCulled;
+CVAR(Bool, vita_spritecull, true, CVAR_ARCHIVE | CVAR_GLOBALCONFIG)
 #define VITA_PROF(c) VitaProfScope vitaProfScope(c)
 #else
 #define VITA_PROF(c)
@@ -487,6 +491,16 @@ void GLSceneDrawer::DrawScene(int drawmode)
 {
 	static int recursion=0;
 	static int ssao_portals_available = 0;
+#ifdef __vita__
+	// [Vita] Only the primary view uses the unmodified camera transform.
+	VitaViewScope vitaScope;
+	if (vita_spritecull && drawmode == DM_MAINVIEW)
+	{
+		VSMatrix clip = gl_RenderState.mProjectionMatrix;
+		clip.multMatrix(gl_RenderState.mViewMatrix);
+		VitaSpriteView.Set(clip.get());
+	}
+#endif
 
 	bool applySSAO = false;
 	if (drawmode == DM_MAINVIEW)

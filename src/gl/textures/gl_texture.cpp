@@ -26,6 +26,8 @@
 
 #ifdef __vita__
 #include "vita/vita_system.h"
+#include "vita/vita_mapcache.h"
+#include "resourcefiles/resourcefile.h"
 #endif
 #include "gl/system/gl_system.h"
 #include "c_cvars.h"
@@ -36,6 +38,9 @@
 #include "c_dispatch.h"
 #include "r_state.h"
 #include "actor.h"
+#ifdef __vita__
+#include "g_level.h"
+#endif
 #include "cmdlib.h"
 #ifdef _WIN32
 #include "win32gliface.h"
@@ -100,6 +105,8 @@ CUSTOM_CVAR(Bool, gl_texture_usehires, true, CVAR_ARCHIVE|CVAR_NOINITCALL)
 // whichever games were played before; vita_precache (all games) decides.
 CVAR(Bool, gl_precache, true, CVAR_ARCHIVE)
 CVAR(Bool, vita_precache, true, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
+CVAR(Bool, vita_blastcache, true, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
+
 #else
 CVAR(Bool, gl_precache, false, CVAR_ARCHIVE)
 #endif
@@ -632,6 +639,19 @@ static void PrecacheTexture(FTexture *tex, int cache)
 
 static void PrecacheSprite(FTexture *tex, SpriteHits &hits)
 {
+#ifdef __vita__
+	// Pin one compressed sprite's source across both trim and upload.
+	// An already resident material needs no extra card access on reload.
+	FileReader source;
+	int lump = tex->GetSourceLump();
+	if (!tex->gl_info.Material[1] && !tex->gl_info.bNoExpand && !tex->bWarped &&
+		!tex->bHasCanvas && lump >= 0 && Wads.GetLumpNamespace(lump) == ns_sprites)
+	{
+		auto *record = Wads.GetLumpRecord(lump);
+		if (record && record->LumpSize > 0 && record->LumpSize <= 1024*1024)
+			source = record->NewReader();
+	}
+#endif
 	FMaterial * gltex = FMaterial::ValidateTexture(tex, true);
 	if (gltex) gltex->PrecacheList(hits);
 }
@@ -739,6 +759,42 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 		}
 	}
 
+#ifdef __vita__
+	// TROT D starts the Imp's forward leap. Track this separately from
+	// the cache option so captures with preloading off can be compared.
+	extern int VitaImpSprite;
+	VitaImpSprite = -1;
+	for (unsigned i = 0; i < sprites.Size(); ++i)
+		if (!strnicmp(sprites[i].name, "TROT", 4)) { VitaImpSprite = int(i); break; }
+	SpriteHits extraHits;
+	const bool plan = vita_precache && vita_blastcache;
+	unsigned extraBytes = 0;
+	std::vector<int> extras;
+	if (plan)
+	{
+		extraHits.Insert(0, true);
+		for (const auto &ref : VitaAssets.frames)
+		{
+			if (unsigned(ref.sprite) >= sprites.Size()) continue;
+			const auto &def = sprites[ref.sprite];
+			if (unsigned(ref.frame) >= def.numframes) continue;
+			for (auto pic : SpriteFrames[def.spriteframes+ref.frame].Texture)
+			{
+				if (!pic.isValid()) continue;
+				const int index = pic.GetIndex();
+				if (index >= TexMan.NumTextures() || spritehitlist[index]) continue;
+				auto *tex = TexMan.ByIndex(index);
+				if (!tex || tex->bHasCanvas || tex->bWarped || tex->GetSourceLump() < 0) continue;
+				const auto bytes = 4ull * (tex->GetWidth()+2) * (tex->GetHeight()+2);
+				if (extraBytes + bytes > 11u*1024*1024 || extras.size() >= 384) continue;
+				spritehitlist[index] = &extraHits;
+				extraBytes += unsigned(bytes);
+				extras.push_back(index);
+			}
+		}
+	}
+#endif
+
 	// delete everything unused before creating any new resources to avoid memory usage peaks.
 
 	// delete unused models
@@ -749,11 +805,34 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 
 	// delete unused textures
 	int cnt = TexMan.NumTextures();
+#ifdef __vita__
+	// Save reloads rebuild the actor list without most transient effects.
+	// Keep their existing materials on the same map, without new uploads.
+	static FString previousMap;
+	const bool reuse = plan && previousMap.IsNotEmpty() && previousMap == level.MapName;
+	previousMap = level.MapName;
+	unsigned kept = 0, keptBytes = 0;
+#endif
 	for (int i = cnt - 1; i >= 0; i--)
 	{
 		FTexture *tex = TexMan.ByIndex(i);
 		if (tex != nullptr)
 		{
+#ifdef __vita__
+			if (reuse && !VitaTexMemoryLow && !texhitlist[i] && !spritehitlist[i] &&
+				(tex->gl_info.Material[0] || tex->gl_info.Material[1]) &&
+				!tex->bHasCanvas && !tex->bWarped && tex->GetSourceLump() >= 0)
+			{
+				const auto bytes = 4ull * (tex->GetWidth()+2) * (tex->GetHeight()+2) *
+					(int(tex->gl_info.Material[0] != nullptr) + int(tex->gl_info.Material[1] != nullptr));
+				if (keptBytes + bytes <= 12u*1024*1024)
+				{
+					keptBytes += unsigned(bytes);
+					++kept;
+					continue;
+				}
+			}
+#endif
 			if (!texhitlist[i])
 			{
 				if (tex->gl_info.Material[0]) tex->gl_info.Material[0]->Clean(true);
@@ -782,6 +861,9 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 			if (tex != nullptr)
 			{
 				PrecacheTexture(tex, texhitlist[i]);
+#ifdef __vita__
+				if (spritehitlist[i] == &extraHits) continue;
+#endif
 				if (spritehitlist[i] != nullptr && (*spritehitlist[i]).CountUsed() > 0)
 				{
 					PrecacheSprite(tex, *spritehitlist[i]);
@@ -797,6 +879,25 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 				Models[i]->BuildVertexBuffer(&renderer);
 		}
 
+#ifdef __vita__
+		// Give level geometry and resident actors priority over optional effects.
+		if (plan)
+		{
+			const auto start = Vita_TimeUS();
+			const int before = VitaProfTexture.count;
+			unsigned visited = 0;
+			for (int i : extras)
+			{
+				if (VitaTexMemoryLow || Vita_TimeUS()-start >= 1500000) break;
+				PrecacheSprite(TexMan.ByIndex(i), extraHits);
+				++visited;
+			}
+			Vita_Log("combat reuse: same=%d materials=%u estimateKB=%u", int(reuse), kept, keptBytes/1024);
+			Vita_Log("map sprites: candidates=%u visited=%u rgbaKB=%u uploads=%d ms=%.1f lowmem=%d",
+				unsigned(extras.size()), visited, extraBytes/1024, VitaProfTexture.count-before,
+				(Vita_TimeUS()-start)*.001, int(VitaTexMemoryLow));
+		}
+#endif
 		precache.Unclock();
 		DPrintf(DMSG_NOTIFY, "Textures precached in %.3f ms\n", precache.TimeMS());
 	}
@@ -805,6 +906,8 @@ void gl_PrecacheTexture(uint8_t *texhitlist, TMap<PClassActor*, bool> &actorhitl
 	delete[] spritelist;
 	delete[] modellist;
 #ifdef __vita__
+	extern void Vita_ResetFrameWindow();
+	Vita_ResetFrameWindow();
 	Vita_LogMemory("level loaded");
 #endif
 }

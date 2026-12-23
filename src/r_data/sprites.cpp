@@ -44,6 +44,10 @@ void InitModels();
 //	and range check thing_t sprites patches
 TArray<spritedef_t> sprites;
 TArray<spriteframe_t> SpriteFrames;
+#ifdef __vita__
+// [Vita] Indexed like SpriteFrames. Recompute when loading skins or games.
+TArray<uint8_t> VitaSingleView;
+#endif
 uint32_t			NumStdSprites;		// The first x sprites that don't belong to skins.
 
 struct spriteframewithrotate : public spriteframe_t
@@ -276,8 +280,17 @@ static void R_InstallSprite (int num, spriteframewithrotate *sprtemp, int &maxfr
 	// allocate space for the frames present and copy sprtemp to it
 	sprites[num].numframes = maxframe;
 	sprites[num].spriteframes = uint16_t(framestart = SpriteFrames.Reserve (maxframe));
+#ifdef __vita__
+	VitaSingleView.Resize(SpriteFrames.Size());
+#endif
 	for (frame = 0; frame < maxframe; ++frame)
 	{
+#ifdef __vita__
+		const auto &sf = sprtemp[frame];
+		bool fixed = sf.Flip == 0 || sf.Flip == 0xffff;
+		for (int i = 1; fixed && i < 16; ++i) fixed = sf.Texture[i] == sf.Texture[0];
+		VitaSingleView[framestart+frame] = fixed;
+#endif
 		memcpy (SpriteFrames[framestart+frame].Texture, sprtemp[frame].Texture, sizeof(sprtemp[frame].Texture));
 		SpriteFrames[framestart+frame].Flip = sprtemp[frame].Flip;
 		SpriteFrames[framestart+frame].Voxel = sprtemp[frame].Voxel;
@@ -506,6 +519,12 @@ static void R_ExtendSpriteFrames(spritedef_t &spr, int frame)
 	}
 	// Initialize all new frames to 0.
 	memset(&SpriteFrames[newstart], 0, sizeof(spriteframe_t)*(frame - spr.numframes));
+#ifdef __vita__
+	// Newly allocated and relocated voxel frames take the general path.
+	unsigned oldSize = VitaSingleView.Size();
+	VitaSingleView.Resize(SpriteFrames.Size());
+	for (unsigned n = oldSize; n < VitaSingleView.Size(); ++n) VitaSingleView[n] = 0;
+#endif
 	spr.numframes = frame;
 }
 

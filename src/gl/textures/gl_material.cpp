@@ -54,6 +54,39 @@ CVAR(Bool, vita_softwarp, false, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
 #endif
 #ifdef __vita__
 #include "vita/vita_system.h"
+unsigned long long VitaTrimUS = 0;
+#include "vita/vita_spritecuts.h"
+
+// Bounded direct-mapped metadata. A collision falls back to the full quad.
+struct VitaCutSlot
+{
+	const FMaterial *key;
+	VitaSpriteCuts cuts;
+};
+static VitaCutSlot vitaCuts[2048];
+static VitaCutSlot &Vita_Slot(const FMaterial *mat)
+{
+	uintptr_t p = uintptr_t(mat);
+	return vitaCuts[((p >> 4) ^ (p >> 15)) & 2047];
+}
+const VitaSpriteCuts *Vita_GetCuts(const FMaterial *mat)
+{
+	auto &slot = Vita_Slot(mat);
+	return slot.key == mat ? &slot.cuts : nullptr;
+}
+static void Vita_MeasureSprite(FMaterial *mat, const unsigned char *buffer, int w, int h)
+{
+	auto &slot = Vita_Slot(mat);
+	if (slot.key == mat) slot.key = nullptr;
+	if (!buffer || w != mat->GetWidth() || h != mat->GetHeight() || w > 1024 || h > 1024 ||
+		mat->GetLayers() != 1 || mat->tex->bWarped || mat->tex->bHasCanvas) return;
+	int x = int(mat->GetSpriteUL()*w+.5f), y = int(mat->GetSpriteVT()*h+.5f);
+	int r = int(mat->GetSpriteUR()*w+.5f), b = int(mat->GetSpriteVB()*h+.5f);
+	if (x < 0 || y < 0 || x >= r || y >= b || r > w || b > h) return;
+	VitaSpriteCuts cuts;
+	if (cuts.Measure(buffer + 4*(y*w+x), 4*w, r-x, b-y))
+		slot = {mat, cuts};
+}
 #endif
 
 EXTERN_CVAR(Bool, gl_render_precise)
@@ -337,11 +370,11 @@ const FHardwareTexture *FGLTexture::Bind(int texunit, int clampmode, int transla
 			if (!tex->bHasCanvas)
 			{
 #ifdef __vita__
-				unsigned long long vitaDecode = Vita_TimeUS();
+				unsigned long long vitaDecode = VitaProfEnabled ? Vita_TimeUS() : 0;
 #endif
 				buffer = CreateTexBuffer(translation, w, h, hirescheck, true, alphatrans);
 #ifdef __vita__
-				VitaProfTexDecode.us += Vita_TimeUS() - vitaDecode;
+				if (vitaDecode) VitaProfTexDecode.us += Vita_TimeUS() - vitaDecode;
 #endif
 				if (tex->bWarped && gl.legacyMode && w*h <= 256*256)	// do not software-warp larger textures, especially on the old systems that still need this fallback.
 				{
@@ -361,8 +394,13 @@ const FHardwareTexture *FGLTexture::Bind(int texunit, int clampmode, int transla
 				delete[] buffer;
 				return NULL;
 			}
+#ifdef __vita__
+			if (bExpandFlag && !translation && tex->gl_info.Material[1])
+				Vita_MeasureSprite(tex->gl_info.Material[1], buffer, w, h);
+#endif
 			delete[] buffer;
 #ifdef __vita__
+			if (VitaProfEnabled)
 			{
 				// Unnamed textures (sprites from pk3 paths, canvases...) get a description.
 				FString vitaName = tex->Name.GetChars();	// a copy of its own: it is appended to
@@ -374,6 +412,18 @@ const FHardwareTexture *FGLTexture::Bind(int texunit, int clampmode, int transla
 						vlump >= 0 ? Wads.GetLumpFullName(vlump) : "no lump", hirestexture ? ", hires" : "");
 				}
 				Vita_ProfItem(VitaProfTexture, vitaStart, "texture", vitaName.GetChars());
+			}
+			else
+			{
+				const auto elapsed = Vita_TimeUS() - vitaStart;
+				VitaProfTexture.us += elapsed;
+				if (elapsed >= 2000)
+				{
+					extern void Vita_NoteAsset(bool, unsigned long long, const char *);
+					int lump = tex->GetSourceLump();
+					Vita_NoteAsset(false, elapsed, lump >= 0 ? Wads.GetLumpFullName(lump) : tex->Name.GetChars());
+				}
+				VitaProfTexture.count++;
 			}
 #endif
 		}
@@ -513,7 +563,13 @@ FMaterial::FMaterial(FTexture * tx, bool expanded)
 		// a little adjustment to make sprites look better with texture filtering:
 		// create a 1 pixel wide empty frame around them.
 		int trim[4];
+#ifdef __vita__
+		const auto trimStart = Vita_TimeUS();
+#endif
 		bool trimmed = TrimBorders(trim);	// get the trim size before adding the empty frame
+#ifdef __vita__
+		VitaTrimUS += Vita_TimeUS() - trimStart;
+#endif
 
 		int oldwidth = mWidth;
 		int oldheight = mHeight;
@@ -562,6 +618,10 @@ FMaterial::FMaterial(FTexture * tx, bool expanded)
 
 FMaterial::~FMaterial()
 {
+#ifdef __vita__
+	auto &slot = Vita_Slot(this);
+	if (slot.key == this) slot.key = nullptr;
+#endif
 	for(unsigned i=0;i<mMaterials.Size();i++)
 	{
 		if (mMaterials[i]==this) 

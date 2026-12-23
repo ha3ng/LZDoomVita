@@ -27,6 +27,8 @@
 
 #ifdef __vita__
 #include "vita/vita_system.h"
+#include "vita/vita_frustum.h"
+#include "vita/vita_spritecuts.h"
 #endif
 #include "gl/system/gl_system.h"
 #include "p_local.h"
@@ -83,6 +85,9 @@ EXTERN_CVAR (Bool, r_debug_disable_vis_filter)
 
 extern TArray<spritedef_t> sprites;
 extern TArray<spriteframe_t> SpriteFrames;
+#ifdef __vita__
+extern TArray<uint8_t> VitaSingleView;
+#endif
 extern uint32_t r_renderercaps;
 extern int modellightindex;
 
@@ -177,6 +182,48 @@ void GLSprite::CalculateVertices(FVector3 *v)
 	const bool useOffsets = (actor != nullptr) && !(actor->renderflags & RF_ROLLCENTER);
 
 	// [Nash] check for special sprite drawing modes
+#ifdef __vita__
+	// All untilted, unrolled billboards have the same four corners.
+	// For pitched particles cache the camera rotation, but keep each
+	// sprite's center translation and the original matrix arithmetic.
+	if (!drawBillboardFacingCamera && !drawRollSpriteActor && !isFlatSprite)
+	{
+		if (!drawWithXYBillboard || GLRenderer->mAngles.Pitch.Degrees == 0)
+		{
+			v[0] = FVector3(x1, z1, y1);
+			v[1] = FVector3(x2, z1, y2);
+			v[2] = FVector3(x1, z2, y1);
+			v[3] = FVector3(x2, z2, y2);
+			if (drawWithXYBillboard) { extern unsigned VitaSharedTilt; ++VitaSharedTilt; }
+			return;
+		}
+		const float angle = (270. - GLRenderer->mAngles.Yaw).Radians();
+		const float pitch = -GLRenderer->mAngles.Pitch.Degrees;
+		static float previousAngle, previousPitch;
+		static Matrix3x4 rotation;
+		static bool valid = false;
+		if (!valid || angle != previousAngle || pitch != previousPitch)
+		{
+			rotation.MakeIdentity();
+			rotation.Rotate(-sin(angle), 0, cos(angle), pitch);
+			previousAngle = angle;
+			previousPitch = pitch;
+			valid = true;
+		}
+		else { extern unsigned VitaSharedTilt; ++VitaSharedTilt; }
+		const float cx = (x1+x2)*.5f, cy = (y1+y2)*.5f, cz = (z1+z2)*.5f;
+		Matrix3x4 mat;
+		mat.MakeIdentity();
+		mat.Translate(cx, cz, cy);
+		mat = mat * rotation;
+		mat.Translate(-cx, -cz, -cy);
+		v[0] = mat * FVector3(x1, z1, y1);
+		v[1] = mat * FVector3(x2, z1, y2);
+		v[2] = mat * FVector3(x1, z2, y1);
+		v[3] = mat * FVector3(x2, z2, y2);
+		return;
+	}
+#endif
 	if (drawWithXYBillboard || drawBillboardFacingCamera || drawRollSpriteActor || isFlatSprite)
 	{
 		// Compute center of sprite
@@ -263,6 +310,40 @@ void GLSprite::CalculateVertices(FVector3 *v)
 // 
 //
 //==========================================================================
+
+#ifdef __vita__
+CVAR(Bool, vita_spritecuts, true, CVAR_ARCHIVE | CVAR_GLOBALCONFIG)
+static bool Vita_DrawCutSprite(const GLSprite &s, const FVector3 *v)
+{
+	auto m = s.gltexture;
+	if (!vita_spritecuts || !m || !s.actor || gl.buffermethod == BM_DEFERRED ||
+		s.translation || s.OverrideShader >= 0 || (gl_texture_filter != 0 && gl_texture_filter != 2) ||
+		(s.actor->renderflags & RF_SPRITETYPEMASK) != RF_FACESPRITE ||
+		s.RenderStyle.BlendOp != STYLEOP_Add || s.RenderStyle.SrcAlpha != STYLEALPHA_Src ||
+		(s.RenderStyle.DestAlpha != STYLEALPHA_InvSrc && s.RenderStyle.DestAlpha != STYLEALPHA_One) ||
+		(s.RenderStyle.Flags & STYLEF_RedIsAlpha)) return false;
+	auto cuts = Vita_GetCuts(m);
+	if (!cuts) return false;
+	// Split sprites have partial UVs. Preserve their original geometry.
+	if (std::min(s.ul,s.ur) != m->GetSpriteUL() || std::max(s.ul,s.ur) != m->GetSpriteUR() ||
+		std::min(s.vt,s.vb) != m->GetSpriteVT() || std::max(s.vt,s.vb) != m->GetSpriteVB()) return false;
+	// Avoid extra vertex work on small, distant effects.
+	const float span = fabsf(s.x2-s.x1)+fabsf(s.y2-s.y1)+fabsf(s.z1-s.z2);
+	if (span*6 < fabsf(s.depth)) return false;
+	int offset;
+	auto out = GLRenderer->mVBO->Alloc(8, &offset);
+	const auto right = v[1]-v[0], down = v[2]-v[0];
+	cuts->Strip(s.ul>s.ur, s.vt>s.vb, [&](float u, float t)
+	{
+		const auto pos = v[0] + right*u + down*t;
+		(out++)->Set(pos.X, pos.Y, pos.Z, s.ul+(s.ur-s.ul)*u, s.vt+(s.vb-s.vt)*t);
+	});
+	GLRenderer->mVBO->RenderArray(GL_TRIANGLE_STRIP, offset, 8);
+	extern unsigned VitaCutDraws;
+	++VitaCutDraws;
+	return true;
+}
+#endif
 
 void GLSprite::Draw(int pass)
 {
@@ -456,6 +537,13 @@ void GLSprite::Draw(int pass)
 			FVector3 v[4];
 			gl_RenderState.SetNormal(0, 0, 0);
 			CalculateVertices(v);
+#ifdef __vita__
+			// The color-blend shortcut can source RGB even at zero alpha.
+			if (pass == GLPASS_TRANSLUCENT && !foglayer && !clipping && !lightlist &&
+				!(trans > 1.f-FLT_EPSILON && gl_usecolorblending && fullbright && gltexture &&
+					!gltexture->GetTransparent() && RenderStyle.DestAlpha == STYLEALPHA_One) &&
+				Vita_DrawCutSprite(*this, v)) continue;
+#endif
 			
 			FQuadDrawer qd;
 			qd.Set(0, v[0][0], v[0][1], v[0][2], ul, vt);
@@ -857,7 +945,6 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 	if (!modelframe)
 	{
 		bool mirror;
-		DAngle ang = (thingpos - r_viewpoint.Pos).Angle();
 		FTextureID patch;
 		// [ZZ] add direct picnum override
 		if (isPicnumOverride)
@@ -872,9 +959,20 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 		{
 			DAngle sprangle;
 			int rot;
+#ifdef __vita__
+			// [Vita] Avoid atan2 and interpolation for single-view effects.
+			const auto &def = sprites[spritenum];
+			unsigned slot = def.spriteframes + thing->frame;
+			if (unsigned(thing->frame) < def.numframes && slot < VitaSingleView.Size() && VitaSingleView[slot])
+			{
+				sprangle = 0.;
+				rot = 0;
+			}
+			else
+#endif
 			if (!(thing->renderflags & RF_FLATSPRITE) || thing->flags7 & MF7_SPRITEANGLE)
 			{
-				sprangle = thing->GetSpriteAngle(ang, r_viewpoint.TicFrac);
+				sprangle = thing->GetSpriteAngle((thingpos - r_viewpoint.Pos).Angle(), r_viewpoint.TicFrac);
 				rot = -1;
 			}
 			else
@@ -897,16 +995,30 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 			if (vtex != nullptr && !vtex->bHasCanvas && !vtex->bWarped)
 			{
 				bool vexpand = (type == RF_FACESPRITE) && !vtex->gl_info.bNoExpand;
-				if (vtex->gl_info.Material[vexpand] == nullptr && !Vita_LumpReady(vtex->GetSourceLump(), false)) return;
+				const bool firstUse = vtex->gl_info.Material[vexpand] == nullptr;
+				// Flat blood pools can rotate in all three axes. Bound the full
+				// untrimmed image before any file read. Upright corpses use the
+				// exact quad below once loaded. Avoid predicting floor adjustment.
+				if (VitaSpriteView.enabled && !thruportal &&
+					(type == RF_FLATSPRITE || type == RF_WALLSPRITE ||
+					(firstUse && type == RF_FACESPRITE && !(thing->renderflags & RF_ROLLSPRITE) &&
+					 (gl_spriteclip <= 0 || (gl_spriteclip == 1 && (thing->flags & MF_CORPSE) &&
+					  !(thing->flags & MF_ICECORPSE))))) &&
+					vtex->Scale.X > 0 && vtex->Scale.Y > 0 &&
+					VitaSpriteView.OutsideSprite(x, y, z, vtex->GetWidth(), vtex->GetHeight(),
+						vtex->LeftOffset, vtex->TopOffset, sprscale.X / vtex->Scale.X,
+						sprscale.Y / vtex->Scale.Y, thing->SpriteOffset.X, thing->SpriteOffset.Y))
+				{
+					++VitaCulled.sprites;
+					return;
+				}
+				if (firstUse && !Vita_LumpReady(vtex->GetSourceLump(), false)) return;
 			}
 		}
 #endif
 		gltexture = FMaterial::ValidateTexture(patch, (type == RF_FACESPRITE), false);
 		if (!gltexture)
 			return;
-#ifdef __vita__
-		if (!gltexture->VitaSpriteReady()) return;	// still being read from the card
-#endif
 
 		vt = gltexture->GetSpriteVT();
 		vb = gltexture->GetSpriteVB();
@@ -960,6 +1072,22 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 			x2 = x - viewvecY*rightfac;
 			y1 = y + viewvecX*leftfac;
 			y2 = y + viewvecX*rightfac;
+#ifdef __vita__
+			if (!thruportal && VitaSpriteView.enabled && !(thing->renderflags & RF_ROLLSPRITE))
+			{
+				// Smoke can tilt toward the camera about the quad center.
+				// Bound all such rotations before requesting the upload.
+				const bool rotates = gl_billboard_faces_camera || gl_billboard_mode == 1 ||
+					(thing->renderflags & RF_FORCEXYBILLBOARD);
+				if (rotates ? VitaSpriteView.OutsideSphere((x1+x2)*.5f, (y1+y2)*.5f, (z1+z2)*.5f,
+						(fabsf(x1-x2)+fabsf(y1-y2)+fabsf(z1-z2))*.5f + 1)
+					: VitaSpriteView.Outside(x1, y1, x2, y2, z1, z2))
+				{
+					++VitaCulled.sprites;
+					return;
+				}
+			}
+#endif
 			break;
 		}
 		case RF_FLATSPRITE:
@@ -990,6 +1118,10 @@ void GLSprite::Process(AActor* thing, sector_t * sector, int thruportal, bool is
 			break;
 		}
 		}
+#ifdef __vita__
+		// Do not spend the upload allowance on a culled billboard.
+		if (!gltexture->VitaSpriteReady()) return;
+#endif
 	}
 	else
 	{

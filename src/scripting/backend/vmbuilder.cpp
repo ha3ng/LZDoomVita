@@ -40,6 +40,31 @@
 #include "scripting/vm/jit.h"
 #include "doomerrors.h"
 #include "vmintern.h"
+#ifdef __vita__
+#include "vita/vita_mapcache.h"
+VitaActionTable &Vita_ActionTable()
+{
+	static VitaActionTable table;
+	return table;
+}
+void Vita_ClearActions() { Vita_ActionTable().clear(); }
+
+// The compiler emits one function at a time. Scope the association so an
+// error or nested builder cannot attach arguments to a different action.
+struct VitaEmitScope
+{
+	VMFunctionBuilder *builder;
+	VMFunction *func;
+	VitaEmitScope *previous;
+	static VitaEmitScope *active;
+	VitaEmitScope(VMFunctionBuilder *b, VMFunction *f) : builder(b), func(f), previous(active)
+	{
+		active = this;
+	}
+	~VitaEmitScope() { active = previous; }
+};
+VitaEmitScope *VitaEmitScope::active = nullptr;
+#endif
 
 struct VMRemap
 {
@@ -884,13 +909,16 @@ void FFunctionBuildList::Build()
 			{
 				sfunc->SourceFileName = item.Code->ScriptPosition.FileName;	// remember the file name for printing error messages if something goes wrong in the VM.
 				buildit.BeginStatement(item.Code);
+#ifdef __vita__
+				VitaEmitScope scope(&buildit, sfunc);
+#endif
 				item.Code->Emit(&buildit);
 				buildit.EndStatement();
 				buildit.MakeFunction(sfunc);
 				sfunc->NumArgs = 0;
 				// NumArgs for the VMFunction must be the amount of stack elements, which can differ from the amount of logical function arguments if vectors are in the list.
 				// For the VM a vector is 2 or 3 args, depending on size.
-				auto funcVariant = item.Func->Variants[0];
+				const auto &funcVariant = item.Func->Variants[0];
 				for (unsigned int i = 0; i < funcVariant.Proto->ArgumentTypes.Size(); i++)
 				{
 					auto argType = funcVariant.Proto->ArgumentTypes[i];
@@ -947,6 +975,23 @@ void FFunctionBuildList::DumpJit()
 
 void FunctionCallEmitter::AddParameter(VMFunctionBuilder *build, FxExpression *operand)
 {
+#ifdef __vita__
+	auto scope = VitaEmitScope::active;
+	if (scope && scope->builder == build && operand->ExprType == EFX_Constant && operand->ValueType)
+	{
+		auto arg = static_cast<FxConstant *>(operand);
+		if (arg->ValueType == TypeSound)
+		{
+			int id = arg->GetValue().GetInt();
+			if (id > 0) Vita_ActionTable()[scope->func].push_back({nullptr, id, nullptr});
+		}
+		else if (arg->ValueType->isClassPointer())
+		{
+			auto ptr = arg->GetValue().GetPointer();
+			if (ptr) Vita_ActionTable()[scope->func].push_back({ptr, 0, nullptr});
+		}
+	}
+#endif
 	ExpEmit where = operand->Emit(build);
 
 	if (where.RegType == REGT_NIL)
@@ -1063,6 +1108,13 @@ EXTERN_CVAR(Bool, vm_jit)
 
 ExpEmit FunctionCallEmitter::EmitCall(VMFunctionBuilder *build, TArray<ExpEmit> *ReturnRegs)
 {
+#ifdef __vita__
+	// Follow directly bound script helpers without executing them. Virtual
+	// dispatch is left to the game, as it depends on the runtime receiver.
+	auto scope = VitaEmitScope::active;
+	if (scope && scope->builder == build && virtualselfreg < 0 && !(target->VarFlags & VARF_Native))
+		Vita_ActionTable()[scope->func].push_back({nullptr, 0, target});
+#endif
 	unsigned paramcount = 0;
 	for (auto &func : emitters)
 	{

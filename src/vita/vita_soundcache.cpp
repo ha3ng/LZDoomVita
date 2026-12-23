@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <thread>
+#include <system_error>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <condition_variable>
@@ -112,33 +114,92 @@ static bool WriteAll(SceUID fd, const void *buf, unsigned size)
 	return size == 0 || sceIoWrite(fd, buf, size) == (int)size;
 }
 
-// Builds the index from the pack; stops at the first incomplete record.
+// The launcher starts this before its first frame. Publish an immutable
+// snapshot to the UI, then transfer ownership when OpenAL starts.
+struct PackScan
+{
+	std::unordered_map<uint64_t, Entry> sounds;
+	std::unordered_set<uint64_t> failed;
+	long long end = 0, valid = 0;
+	SceIoStat stamp = {};
+	bool reusable = false;
+	std::thread worker;
+	std::atomic<bool> ready{false}, cancel{false};
+	void Stop()
+	{
+		cancel = true;
+		if (worker.joinable()) worker.join();
+	}
+	~PackScan() { Stop(); }
+};
+static PackScan scan;
+
+static bool SamePack()
+{
+	SceIoStat st = {};
+	return scan.reusable && sceIoGetstat(PackFile, &st)==0 && st.st_size == scan.end &&
+		!memcmp(&st.st_mtime, &scan.stamp.st_mtime, sizeof st.st_mtime);
+}
+
 static void ScanPack()
 {
-	AppendPos = 0;
+	scan.sounds.clear();
+	scan.failed.clear();
+	scan.end = scan.valid = 0;
+	scan.reusable = false;
 	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
 	if (fd < 0) return;
 	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
+	scan.end = end;
+	bool ok = sceIoGetstat(PackFile, &scan.stamp)==0 && scan.stamp.st_size==end;
+	// A commit marker and the next header are contiguous. Read them together.
+	RecordHeader h = {};
 	long long pos = 0;
-	while (pos + (long long)sizeof(RecordHeader) + 4 <= end)
+	if (end >= (long long)sizeof h + 4)
+		ok = (sceIoLseek(fd, 0, SCE_SEEK_SET)==0 && ReadAll(fd, &h, sizeof h)) && ok;
+	while (!scan.cancel && pos + (long long)sizeof h + 4 <= end && h.magic == RecordMagic)
 	{
-		RecordHeader h;
-		uint32_t commit = 0;
-		if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos || !ReadAll(fd, &h, sizeof h) || h.magic != RecordMagic) break;
 		long long dataPos = pos + sizeof h;
 		long long next = dataPos + h.dataSize + 4;
 		if (next > end) break;
-		if (sceIoLseek(fd, dataPos + h.dataSize, SCE_SEEK_SET) != dataPos + h.dataSize || !ReadAll(fd, &commit, 4) || commit != CommitMagic) break;
-		uint64_t key = h.keyLo | ((uint64_t)h.keyHi << 32);
-		if (h.channels == 0) Failed.insert(key);
+		struct { uint32_t commit; RecordHeader header; } tail = {};
+		bool more = next + (long long)sizeof h + 4 <= end;
+		if (sceIoLseek(fd, next-4, SCE_SEEK_SET)!=next-4 || !ReadAll(fd, &tail, more ? sizeof tail : 4))
+		{
+			ok = false;
+			break;
+		}
+		if (tail.commit != CommitMagic) break;
+		uint64_t key = h.keyLo | (uint64_t(h.keyHi) << 32);
+		if (h.channels == 0) scan.failed.insert(key);
 		else if ((h.channels == 1 || h.channels == 2) && (h.bits == 8 || h.bits == 16) && h.rate > 0)
-			OnCard[key] = { h, dataPos };
+			scan.sounds[key] = { h, dataPos };
 		pos = next;
+		h = tail.header;
 	}
 	sceIoClose(fd);
-	if (pos < end)
-		Vita_Log("Sound cache: ignoring %lld bytes of an interrupted write", end - pos);
-	AppendPos = pos;
+	scan.valid = pos;
+	scan.reusable = ok && !scan.cancel;
+}
+
+void VitaSndCache_StartScan()
+{
+	if (Started || scan.worker.joinable()) return;
+	scan.ready = false;
+	scan.cancel = false;
+	try
+	{
+		scan.worker = std::thread([] {
+			sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
+			sceKernelChangeThreadPriority(0, sceKernelGetThreadCurrentPriority()+8);
+			ScanPack();
+			scan.ready = true;
+		});
+	}
+	catch (const std::system_error &)
+	{
+		scan.ready = true; // the synchronous fallback runs during sound init
+	}
 }
 
 // Appends one record. With `sync`, it is flushed to the card before this
@@ -233,7 +294,17 @@ void VitaSndCache_Init(VitaPcmDecoder decoder)
 	if (Started) return;
 	Decoder = decoder;
 	sceIoMkdir(VITA_DATA_DIR "cache", 0777);
-	ScanPack();
+	auto start = Vita_TimeUS();
+	if (scan.worker.joinable()) scan.worker.join();
+	bool reused = SamePack();
+	scan.cancel = false;
+	if (!reused) ScanPack();
+	OnCard = std::move(scan.sounds);
+	Failed = std::move(scan.failed);
+	AppendPos = scan.valid;
+	scan.reusable = false;
+	if (scan.valid < scan.end) Vita_Log("Sound cache: ignoring %lld bytes of an interrupted write", scan.end-scan.valid);
+	Vita_Log("Sound index: %s, main thread %.1f ms", reused ? "reused" : "scanned", (Vita_TimeUS()-start)/1000.);
 	Vita_Log("Sound cache: %d decoded sounds on the card (%d undecodable)", (int)OnCard.size(), (int)Failed.size());
 	Quit = false;
 	Worker = std::thread(WorkerMain);
@@ -261,6 +332,21 @@ bool VitaSndCache_Has(uint64_t key)
 {
 	std::lock_guard<std::mutex> lock(Lock);
 	return OnCard.count(key) != 0;
+}
+
+bool VitaSndCache_LengthMS(uint64_t key, unsigned &ms)
+{
+	std::lock_guard<std::mutex> lock(Lock);
+	auto it = OnCard.find(key);
+	if (it == OnCard.end()) return false;
+	const auto &h = it->second.h;
+	if ((h.channels != 1 && h.channels != 2) || (h.bits != 8 && h.bits != 16) || !h.rate) return false;
+	const unsigned stride = h.channels * (h.bits / 8);
+	if (!h.dataSize || h.dataSize % stride) return false;
+	const auto duration = (uint64_t(h.dataSize / stride) * 1000) / h.rate;
+	if (duration > 0xffffffffu) return false;
+	ms = unsigned(duration);
+	return true;
 }
 
 bool VitaSndCache_Known(uint64_t key)
@@ -529,28 +615,30 @@ void VitaSndCache_BuildEnd()
 
 bool VitaSndCache_PeekStats(int &sounds, long long &bytes)
 {
-	sounds = 0;
-	bytes = 0;
-	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
-	if (fd < 0) return false;
-	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
-	long long pos = 0;
-	while (pos + (long long)sizeof(RecordHeader) + 4 <= end)
+	if (Started)
 	{
-		RecordHeader h;
-		if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos || !ReadAll(fd, &h, sizeof h) || h.magic != RecordMagic) break;
-		long long next = pos + sizeof h + h.dataSize + 4;
-		if (next > end) break;
-		if (h.channels != 0) sounds++;
-		pos = next;
+		std::lock_guard<std::mutex> lock(Lock);
+		sounds = int(OnCard.size());
+		std::lock_guard<std::mutex> wl(WriteLock);
+		bytes = AppendPos;
+		return true;
 	}
-	sceIoClose(fd);
-	bytes = end;
+	if (!scan.ready) return false;
+	sounds = int(scan.sounds.size());
+	bytes = scan.end;
 	return true;
 }
 
 bool VitaSndCache_DeleteAll()
 {
 	if (Started) return false;
-	return sceIoRemove(PackFile) >= 0;
+	scan.Stop();
+	bool ok = sceIoRemove(PackFile) >= 0;
+	scan.reusable = false;
+	scan.sounds.clear();
+	scan.failed.clear();
+	scan.valid = scan.end = 0;
+	if (!ok) VitaSndCache_StartScan();
+	else scan.ready = true;
+	return ok;
 }

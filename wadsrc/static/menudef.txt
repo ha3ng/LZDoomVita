@@ -2808,6 +2808,8 @@ OptionMenu "VitaOptions" protected
 	StaticText "Each light redraws the surfaces it touches.", 0
 	StaticText "Turning lights off helps most in big explosions.", 0
 	StaticText " "
+	Option "Trim transparent sprite corners", "vita_spritecuts", "OnOff"
+	Option "Preload map effects and sounds", "vita_blastcache", "OnOff"
 	Option "Preload level textures",		"vita_precache",		"OnOff"
 	Option "Cache decoded sounds",			"vita_soundprefetch",	"OnOff"
 	Option "Load sprites in background",	"vita_asyncsprites",	"OnOff"
@@ -2820,9 +2822,12 @@ OptionMenu "VitaOptions" protected
 	StaticText "Turning or tilting the Vita turns the view.", 0
 	StaticText " "
 	StaticText "Display", 1
+	Option "60 Hz frame pacing", "r_ticstability", "OnOff"
 	Option "Show FPS counter",				"vid_fps",				"OnOff"
 	StaticText " "
 	StaticText "Troubleshooting", 1
+	Option "Log frame stats (300 frames)", "vita_framestats", "OnOff"
+	Option "Cull offscreen sprites", "vita_spritecull", "OnOff"
 	Option "Log slow frames",				"vita_hitchlog",		"OnOff"
 	StaticText "Writes to ux0:data/lzdoom/lzdoom.log; costs speed.", 0
 }

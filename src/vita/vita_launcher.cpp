@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <array>
+#include <map>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -132,9 +134,6 @@ static const uint32_t COL_RUN_EDGE  = RGB(90, 210, 130);
 static const uint32_t COL_RUN_OFF   = RGB(60, 64, 72);
 
 static uint32_t *fb;			// buffer being drawn
-static unsigned char font[4096];	// 8x16 VGA font, 256 glyphs
-static bool haveFont;
-
 static void FillRect(int x, int y, int w, int h, uint32_t c)
 {
 	if (x < 0) { w += x; x = 0; }
@@ -156,51 +155,107 @@ static void FrameRect(int x, int y, int w, int h, int t, uint32_t c)
 	FillRect(x + w - t, y, t, h, c);
 }
 
-// Glyphs are 8x16 scaled to (8*scale)x(16*scale); scale may be fractional.
-static int CharW(float scale) { return (int)(8 * scale); }
+// Pretendard coverage masks at the four UI sizes. Read only the Hangul
+// syllables used by installed games and mods, before drawing the first frame.
+static unsigned char font[95*(16*16 + 24*24 + 32*32 + 40*40 + 4)];
+static std::map<unsigned, std::array<unsigned char, 288>> hangul;
+static bool haveFont;
 
-static void DrawChar(int x, int y, unsigned char ch, float scale, uint32_t c)
+static unsigned NextChar(const std::string &s, size_t &i)
 {
-	int w = (int)(8 * scale), h = (int)(16 * scale);
-	if (!haveFont)
-	{
-		if (ch != ' ') FrameRect(x + 1, y + 2, w - 2, h - 4, 1, c);
-		return;
-	}
-	const unsigned char *g = font + ch * 16;
-	for (int j = 0; j < h; j++)
-	{
-		int py = y + j;
-		if (py < 0 || py >= SCR_H) continue;
-		unsigned char bits = g[(int)(j / scale)];
-		if (!bits) continue;
-		uint32_t *row = fb + py * SCR_W;
-		for (int i = 0; i < w; i++)
-		{
-			int px = x + i;
-			if (px >= 0 && px < SCR_W && (bits & (0x80 >> (int)(i / scale)))) row[px] = c;
-		}
-	}
+	unsigned char c = s[i++];
+	if (c < 128) return c >= 32 && c < 127 ? c : '?';
+	int count = c < 192 ? 0 : c < 224 ? 1 : c < 240 ? 2 : 3;
+	unsigned u = c & (127 >> (count+1));
+	while (count-- && i < s.size() && (s[i]&192)==128) u = (u<<6) | (s[i++]&63);
+	return u >= 0xac00 && u <= 0xd7a3 ? u : '?';
+}
+
+static int CharW(float scale) { return int(8*scale); }
+
+static const unsigned char *Glyph(unsigned ch, int cell)
+{
+	int offset = 0;
+	for (int n=16; n<cell; n+=8) offset += 95*(1+n*n);
+	return font + offset + (ch-32)*(1+cell*cell);
+}
+
+static int Advance(unsigned ch, int cell)
+{
+	if (ch>=128) return cell*5/6;
+	return haveFont ? Glyph(ch,cell)[0] : cell/2;
+}
+
+static int TextWidth(const std::string &s, float scale)
+{
+	int width = 0;
+	for (size_t i=0; i<s.size();) width += Advance(NextChar(s,i),int(16*scale));
+	return width;
 }
 
 static void DrawText(int x, int y, const std::string &s, float scale, uint32_t c)
 {
-	int cw = CharW(scale);
-	for (unsigned char ch : s)
+	int cell = int(16*scale);
+	for (size_t k=0; k<s.size();)
 	{
-		DrawChar(x, y, ch < 0x80 ? ch : '?', scale, c);
-		x += cw;
+		unsigned ch = NextChar(s,k);
+		int step = Advance(ch,cell);
+		auto ko = ch>=128 ? hangul.find(ch) : hangul.end();
+		const unsigned char *g = ko!=hangul.end() ? ko->second.data() : Glyph(ch<128 ? ch : '?',cell)+1;
+		if (!haveFont)
+		{
+			if (ch!=' ') FrameRect(x+1,y+2,step-2,cell-4,1,c);
+			x += step;
+			continue;
+		}
+		for (int j=0;j<cell;++j)
+		{
+			if (unsigned(y+j)>=SCR_H) continue;
+			for (int i=0;i<cell;++i)
+			{
+				unsigned a;
+				if (ko==hangul.end()) a=g[j*cell+i];
+				else
+				{
+					int n = (j*24/cell)*24+i*24/cell;
+					a = ((g[n/2] >> ((n&1)?0:4))&15)*17;
+				}
+				if (!a || unsigned(x+i)>=SCR_W) continue;
+				uint32_t &d = fb[(y+j)*SCR_W+x+i];
+				if (a==255) { d=c; continue; }
+				uint32_t rb = (((c&0xff00ff)*a+(d&0xff00ff)*(256-a))>>8)&0xff00ff;
+				uint32_t green = (((c&0xff00)*a+(d&0xff00)*(256-a))>>8)&0xff00;
+				d = 0xff000000u | rb | green;
+			}
+		}
+		x += step;
 	}
 }
 
-static int TextWidth(const std::string &s, float scale) { return (int)s.size() * CharW(scale); }
-
-// Shortens s to at most maxChars, keeping the end (the extension) visible.
-static std::string Fit(const std::string &s, int maxChars)
+static std::string FitPixels(const std::string &s, int width, float scale, bool endOnly=false)
 {
-	if ((int)s.size() <= maxChars || maxChars < 6) return s.substr(0, std::max(0, maxChars));
-	int tail = std::min(8, maxChars / 3);
-	return s.substr(0, maxChars - tail - 2) + ".." + s.substr(s.size() - tail);
+	if (TextWidth(s,scale)<=width) return s;
+	const int cell = int(16*scale);
+	int left = width-TextWidth("...",scale);
+	size_t tail=s.size(), head=0;
+	while (tail)
+	{
+		size_t pos=tail-1;
+		while (pos && (s[pos]&192)==128) --pos;
+		size_t p=pos;
+		int w=Advance(NextChar(s,p),cell);
+		if (w>left || (!endOnly && left-w<width/2)) break;
+		tail=pos;
+		left-=w;
+	}
+	while (!endOnly && head<tail)
+	{
+		size_t p=head;
+		left-=Advance(NextChar(s,p),cell);
+		if (left<0) break;
+		head=p;
+	}
+	return s.substr(0,head)+"..."+s.substr(tail);
 }
 
 static std::string SizeText(long long bytes)
@@ -227,8 +282,10 @@ static const int ARGS_X = 16, ARGS_Y = 486, ARGS_W = 712, ARGS_H = 44;
 static const int SET_X = 800, SET_Y = 8, SET_W = 144, SET_H = 48;	// SETTINGS button
 
 // Settings screen rows
-enum { SET_FPS, SET_BUILD, SET_DELETE, SET_QUIT, SET_BACK, SET_COUNT };
-static const int SROW_X = 16, SROW_Y = 150, SROW_W = 928, SROW_H = 64, SROW_GAP = 10;
+enum { SET_BUILD, SET_DELETE, SET_BACK, SET_QUIT, SET_COUNT };
+enum { F_GAME, F_MODS, F_CLEAR, F_SETTINGS, F_ARGS, F_RUN };
+static const int CLEAR_X = 824, CLEAR_Y = PANEL_Y+2, CLEAR_W = 112, CLEAR_H = 40;
+static const int SROW_X = 16, SROW_Y = 150, SROW_W = 928, SROW_H = 78, SROW_GAP = 12;
 static const size_t MAX_ARGS_LEN = 240;
 
 // ---------------------------------------------------------------------------
@@ -322,7 +379,6 @@ struct Launcher
 	ListState list[2];				// 0 = IWADs, 1 = mods
 	int focus = 0;
 	std::string lastError;
-	bool showFps = false;	// passed to the engine as +vid_fps
 	std::string extraArgs;	// typed by the user, added after the launcher's own
 	bool editing = false;	// on-screen keyboard shown
 	bool settings = false;	// settings screen shown
@@ -435,6 +491,47 @@ struct Launcher
 		if (s.cursor >= s.scroll + VISIBLE_ROWS) s.scroll = s.cursor - VISIBLE_ROWS + 1;
 	}
 
+	// Focus 0 and 1 always refer to the two file lists.
+	void Focus(int target)
+	{
+		focus = target;
+		if (target < 2)
+		{
+			MoveCursor(target,0);
+		}
+	}
+
+	void Navigate(int dx, int dy)
+	{
+		if (focus<2)
+		{
+			if (dx) Focus(dx<0 ? 0 : 1);
+			else if (dy<0 && list[focus].cursor==0)
+				Focus(focus==1 ? F_CLEAR : F_SETTINGS);
+			else if (dy>0 && list[focus].cursor+1>=Count(focus))
+				Focus(focus==0 ? F_ARGS : F_RUN);
+			else MoveCursor(focus,dy);
+		}
+		else if (focus==F_SETTINGS) Focus(dy<0 ? F_RUN : dx<0 ? 0 : F_CLEAR);
+		else if (focus==F_CLEAR) Focus(dy<0 ? F_SETTINGS : dx<0 ? 0 : 1);
+		else if (dx) Focus(dx<0 ? F_ARGS : F_RUN);
+		else if (dy>0) Focus(F_SETTINGS);
+		else Focus(focus==F_ARGS ? 0 : 1);
+	}
+
+	bool Select()
+	{
+		switch (focus)
+		{
+		case F_SETTINGS: OpenSettings(); break;
+		case F_CLEAR: chosenMods.clear(); break;
+		case F_ARGS: editing = true; break;
+		case F_RUN: return CanRun();
+		default: Activate(focus, list[focus].cursor); break;
+		}
+		return false;
+	}
+
 	bool CanRun() const { return chosenIwad >= 0; }
 };
 
@@ -447,11 +544,14 @@ static void DrawPanel(const Launcher &L, int l)
 
 	std::string title = l == 0 ? "GAME (IWAD)" : "MODS";
 	DrawText(x + 14, PANEL_Y + 8, title, 2.0f, active ? COL_TEXT : COL_DIM);
-	if (l == 1 && !L.chosenMods.empty())
+	if (l == 1)
 	{
 		char buf[32];
 		snprintf(buf, sizeof buf, "%d selected", (int)L.chosenMods.size());
-		DrawText(x + PANEL_W - 14 - TextWidth(buf, 1.0f), PANEL_Y + 16, buf, 1.0f, COL_CHOSEN);
+		DrawText(CLEAR_X - 16 - TextWidth(buf,1.f), PANEL_Y + 14, buf, 1.f, COL_DIM);
+		FillRect(CLEAR_X, CLEAR_Y, CLEAR_W, CLEAR_H, L.focus==F_CLEAR ? COL_CURSOR : COL_PANEL_ACT);
+		FrameRect(CLEAR_X, CLEAR_Y, CLEAR_W, CLEAR_H, 2, L.focus==F_CLEAR ? COL_CHOSEN : COL_BORDER);
+		DrawText(CLEAR_X+(CLEAR_W-TextWidth("Clear all",1.5f))/2,CLEAR_Y+8,"Clear all",1.5f,COL_TEXT);
 	}
 
 	int n = L.Count(l);
@@ -474,7 +574,6 @@ static void DrawPanel(const Launcher &L, int l)
 	}
 
 	const ListState &s = L.list[l];
-	int textChars = (PANEL_W - 14 - 52 - 70) / CharW(ROW_SCALE);
 	for (int r = 0; r < VISIBLE_ROWS; r++)
 	{
 		int i = s.scroll + r;
@@ -503,7 +602,7 @@ static void DrawPanel(const Launcher &L, int l)
 		}
 		uint32_t c = chosen ? COL_CHOSEN : COL_TEXT;
 		DrawText(x + 14, y + 8, mark, ROW_SCALE, c);
-		DrawText(x + 66, y + 8, Fit(f.name, textChars), ROW_SCALE, c);
+		DrawText(x + 66, y + 8, FitPixels(f.name, PANEL_W-158, ROW_SCALE), ROW_SCALE, c);
 		std::string size = SizeText(f.size);
 		DrawText(x + PANEL_W - 22 - TextWidth(size, 1.0f), y + 12, size, 1.0f, COL_DIM);
 	}
@@ -534,7 +633,7 @@ static void DrawLauncher(const Launcher &L)
 		DrawText(ex + 10, 10, "Last run stopped with an error:", 1.0f, COL_CHOSEN);
 		std::string msg = L.lastError;
 		for (auto &ch : msg) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
-		DrawText(ex + 10, 32, Fit(msg, (ew - 20) / CharW(1.0f)), 1.0f, COL_TEXT);
+		DrawText(ex + 10, 32, FitPixels(msg,ew-20,1.f), 1.0f, COL_TEXT);
 	}
 	else if (!L.message.empty())
 	{
@@ -550,12 +649,12 @@ static void DrawLauncher(const Launcher &L)
 			cut = msg.rfind(' ', per);
 			if (cut == std::string::npos || cut == 0) cut = per;
 		}
-		DrawText(ex + 10, 12, msg.substr(0, cut), 1.0f, COL_TEXT);
+		DrawText(ex + 10, 12, FitPixels(msg.substr(0,cut),ew-20,1.f), 1.0f, COL_TEXT);
 		if (cut < msg.size())
 		{
 			std::string rest = msg.substr(cut);
 			if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
-			DrawText(ex + 10, 32, Fit(rest, per), 1.0f, COL_TEXT);
+			DrawText(ex + 10, 32, FitPixels(rest,ew-20,1.f), 1.0f, COL_TEXT);
 		}
 	}
 	else
@@ -564,7 +663,7 @@ static void DrawLauncher(const Launcher &L)
 		DrawText(SET_X - 14 - TextWidth(ver, 1.0f), 26, ver, 1.0f, COL_DIM);
 	}
 	FillRect(SET_X, SET_Y, SET_W, SET_H, COL_PANEL);
-	FrameRect(SET_X, SET_Y, SET_W, SET_H, 2, COL_BORDER);
+	FrameRect(SET_X, SET_Y, SET_W, SET_H, 2, L.focus==F_SETTINGS ? COL_CHOSEN : COL_BORDER);
 	DrawText(SET_X + (SET_W - TextWidth("SETTINGS", 1.5f)) / 2, SET_Y + 12, "SETTINGS", 1.5f, COL_TEXT);
 
 	DrawPanel(L, 0);
@@ -573,11 +672,11 @@ static void DrawLauncher(const Launcher &L)
 	// Hints
 	int hy = PANEL_Y + PANEL_H + 4;
 	DrawText(16, hy,      "D-pad: move  X: select  L/R: switch list  Square: clear mods", 1.0f, COL_DIM);
-	DrawText(16, hy + 18, "Circle: arguments  Start: run  Select: settings (FPS, sound cache)", 1.0f, COL_DIM);
+	DrawText(16, hy + 18, "Circle: arguments  Start: run  Select: settings", 1.0f, COL_DIM);
 
 	// Extra arguments
 	FillRect(ARGS_X, ARGS_Y, ARGS_W, ARGS_H, COL_PANEL);
-	FrameRect(ARGS_X, ARGS_Y, ARGS_W, ARGS_H, 2, L.extraArgs.empty() ? COL_BORDER : COL_CHOSEN);
+	FrameRect(ARGS_X, ARGS_Y, ARGS_W, ARGS_H, 2, L.focus==F_ARGS ? COL_CHOSEN : COL_BORDER);
 	DrawText(ARGS_X + 10, ARGS_Y + 10, "ARGS", 1.5f, COL_DIM);
 	{
 		int tx = ARGS_X + 10 + TextWidth("ARGS ", 1.5f);
@@ -585,9 +684,7 @@ static void DrawLauncher(const Launcher &L)
 			DrawText(tx, ARGS_Y + 14, "none - tap or press Circle to add", 1.0f, COL_DIM);
 		else
 		{
-			int maxChars = (ARGS_X + ARGS_W - 10 - tx) / CharW(1.5f);
-			std::string t = L.extraArgs;
-			if ((int)t.size() > maxChars) t = ".." + t.substr(t.size() - (maxChars - 2));
+			std::string t = FitPixels(L.extraArgs,ARGS_X+ARGS_W-tx-12,1.5f,true);
 			DrawText(tx, ARGS_Y + 10, t, 1.5f, COL_CHOSEN);
 		}
 	}
@@ -596,7 +693,7 @@ static void DrawLauncher(const Launcher &L)
 	// RUN button
 	bool can = L.CanRun();
 	FillRect(RUN_X, RUN_Y, RUN_W, RUN_H, can ? COL_RUN : COL_RUN_OFF);
-	FrameRect(RUN_X, RUN_Y, RUN_W, RUN_H, 3, can ? COL_RUN_EDGE : COL_BORDER);
+	FrameRect(RUN_X, RUN_Y, RUN_W, RUN_H, 3, L.focus==F_RUN ? COL_CHOSEN : can ? COL_RUN_EDGE : COL_BORDER);
 	std::string run = "RUN";
 	DrawText(RUN_X + (RUN_W - TextWidth(run, 2.5f)) / 2, RUN_Y + (RUN_H - 40) / 2, run, 2.5f, can ? COL_TEXT : COL_DIM);
 }
@@ -629,7 +726,8 @@ static void DrawSettings(const Launcher &L)
 	FrameRect(16, 64, SCR_W - 32, 68, 2, COL_BORDER);
 	DrawText(30, 74, "Sound cache", 1.5f, COL_TEXT);
 	char status[96];
-	if (L.cacheKnown && L.cacheSounds > 0)
+	if (!L.cacheKnown) snprintf(status, sizeof status, "Checking sound cache...");
+	else if (L.cacheSounds > 0)
 		snprintf(status, sizeof status, "%d decoded sounds, %.0f MB on the card", L.cacheSounds, L.cacheBytes / (1024.0 * 1024.0));
 	else
 		snprintf(status, sizeof status, "Empty");
@@ -648,17 +746,13 @@ static void DrawSettings(const Launcher &L)
 		std::string subText;
 		switch (i)
 		{
-		case SET_FPS:
-			title = L.showFps ? "FPS counter: ON" : "FPS counter: OFF";
-			subText = "Shows frames per second while you play.";
-			break;
 		case SET_BUILD:
 			title = "Build sound cache";
 			subText = L.CanRun() ? "For " + GameLine(L) + ": decodes every sound now, so none stalls the game later."
 				: "Choose a game first.";
 			break;
 		case SET_DELETE:
-			title = L.deleteArmed ? "Delete sound cache - press X again" : "Delete sound cache";
+			title = L.deleteArmed ? "Delete sound cache - tap or press X again" : "Delete sound cache";
 			subText = "Frees the space. Sounds are decoded again as they play.";
 			break;
 		case SET_QUIT:
@@ -672,8 +766,8 @@ static void DrawSettings(const Launcher &L)
 		}
 		(void)sub;
 		uint32_t tc = !enabled ? COL_DIM : (i == SET_DELETE && L.deleteArmed ? COL_TITLE : COL_TEXT);
-		DrawText(x + 16, y + (subText.empty() ? 20 : 8), title, 1.5f, tc);
-		if (!subText.empty()) DrawText(x + 16, y + 40, Fit(subText, (w - 32) / CharW(1.0f)), 1.0f, COL_DIM);
+		DrawText(x + 16, y + (subText.empty() ? 27 : 14), title, 1.5f, tc);
+		if (!subText.empty()) DrawText(x + 16, y + 46, FitPixels(subText,w-32,1.f), 1.0f, COL_DIM);
 	}
 
 	DrawText(16, SCR_H - 24, "D-pad: move   X: select   Circle: back", 1.0f, COL_DIM);
@@ -689,9 +783,7 @@ static void DrawKeyboard(const Launcher &L)
 	int fx = 16, fy = 70, fw = SCR_W - 32, fh = 56;
 	FillRect(fx, fy, fw, fh, COL_PANEL_ACT);
 	FrameRect(fx, fy, fw, fh, 2, COL_BORDER_ACT);
-	int maxChars = (fw - 24) / CharW(2.0f) - 1;
-	std::string t = L.extraArgs;
-	if ((int)t.size() > maxChars) t = ".." + t.substr(t.size() - (maxChars - 2));
+	std::string t = FitPixels(L.extraArgs,fw-44,2.f,true);
 	DrawText(fx + 12, fy + 12, t, 2.0f, COL_TEXT);
 	FillRect(fx + 12 + TextWidth(t, 2.0f), fy + 12, CharW(2.0f), 32, COL_CHOSEN);
 
@@ -720,14 +812,15 @@ static void DrawLoadingProgress(float fraction, const char *stage)
 {
 	if (fraction < 0) fraction = 0;
 	if (fraction > 1) fraction = 1;
-	FillRect(0, BAR_Y - 4, SCR_W, BAR_H + 70, RGB(0, 0, 0));
-	FrameRect(BAR_X - 3, BAR_Y - 3, BAR_W + 6, BAR_H + 6, 2, COL_BORDER);
+	// Leave both buffers' static outlines untouched during progress updates.
 	int filled = (int)(BAR_W * fraction);
 	FillRect(BAR_X, BAR_Y, filled, BAR_H, COL_TITLE);
+	FillRect(BAR_X + filled, BAR_Y, BAR_W - filled, BAR_H, RGB(0, 0, 0));
+	FillRect(0, BAR_Y + BAR_H + 8, SCR_W, 54, RGB(0, 0, 0));
 	char pct[16];
 	snprintf(pct, sizeof pct, "%d%%", (int)(fraction * 100 + 0.5f));
 	DrawText(BAR_X + BAR_W - TextWidth(pct, 1.5f), BAR_Y + BAR_H + 10, pct, 1.5f, COL_TEXT);
-	if (stage) DrawText(BAR_X, BAR_Y + BAR_H + 10, Fit(stage, 40), 1.5f, COL_DIM);
+	if (stage) DrawText(BAR_X, BAR_Y + BAR_H + 10, FitPixels(stage,BAR_W-88,1.5f), 1.5f, COL_DIM);
 }
 
 static void DrawLoading(const Launcher &L)
@@ -735,6 +828,8 @@ static void DrawLoading(const Launcher &L)
 	FillRect(0, 0, SCR_W, SCR_H, RGB(0, 0, 0));
 	std::string msg = L.build ? "Building sound cache..." : "Loading...";
 	DrawText((SCR_W - TextWidth(msg, 2.5f)) / 2, SCR_H / 2 - 50, msg, 2.5f, COL_TEXT);
+	// Three bright pixels and a two-pixel gap on every side of the fill.
+	FrameRect(BAR_X - 5, BAR_Y - 5, BAR_W + 10, BAR_H + 10, 3, RGB(148, 160, 184));
 	DrawLoadingProgress(0, "Starting");
 	if (L.chosenIwad >= 0)
 	{
@@ -745,7 +840,7 @@ static void DrawLoading(const Launcher &L)
 			snprintf(buf, sizeof buf, " + %d mod%s", (int)L.chosenMods.size(), L.chosenMods.size() > 1 ? "s" : "");
 			line += buf;
 		}
-		line = Fit(line, SCR_W / CharW(1.5f) - 4);
+		line = FitPixels(line,SCR_W-48,1.5f);
 		DrawText((SCR_W - TextWidth(line, 1.5f)) / 2, SCR_H / 2 + 10, line, 1.5f, COL_DIM);
 	}
 }
@@ -773,10 +868,6 @@ static void LoadSelection(Launcher &L)
 			L.extraArgs = line + 5;
 			if (L.extraArgs.size() > MAX_ARGS_LEN) L.extraArgs.resize(MAX_ARGS_LEN);
 		}
-		else if (!strncmp(line, "fps=", 4))
-		{
-			L.showFps = atoi(line + 4) != 0;
-		}
 		else if (!strncmp(line, "mod=", 4))
 		{
 			for (size_t i = 0; i < L.mods.size(); i++)
@@ -790,7 +881,6 @@ static void SaveSelection(const Launcher &L)
 {
 	FILE *f = fopen(VITA_LAUNCHER_CFG, "w");
 	if (!f) return;
-	fprintf(f, "fps=%d\n", L.showFps ? 1 : 0);
 	if (!L.extraArgs.empty()) fprintf(f, "args=%s\n", L.extraArgs.c_str());
 	if (L.chosenIwad >= 0) fprintf(f, "iwad=%s\n", L.iwads[L.chosenIwad].path.c_str());
 	for (int i : L.chosenMods) fprintf(f, "mod=%s\n", L.mods[i].path.c_str());
@@ -825,7 +915,7 @@ static bool AllocDisplay(DisplayBuffer &b)
 	return true;
 }
 
-static void ShowBuffer(const DisplayBuffer &b)
+static bool ShowBuffer(const DisplayBuffer &b)
 {
 	SceDisplayFrameBuf param = {};
 	param.size = sizeof(param);
@@ -834,18 +924,36 @@ static void ShowBuffer(const DisplayBuffer &b)
 	param.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
 	param.width = SCR_W;
 	param.height = SCR_H;
-	sceDisplaySetFrameBuf(&param, SCE_DISPLAY_SETBUF_NEXTFRAME);
+	return sceDisplaySetFrameBuf(&param, SCE_DISPLAY_SETBUF_NEXTFRAME) >= 0;
 }
 
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
 
-static void LoadFont()
+static void LoadFont(const Launcher &L)
 {
 	FILE *f = fopen(VITA_APP_DIR "launcher_font.bin", "rb");
 	if (!f) return;
 	haveFont = fread(font, 1, sizeof font, f) == sizeof font;
+	auto collect = [](const std::string &s) {
+		for (size_t i=0;i<s.size();)
+		{
+			unsigned ch=NextChar(s,i);
+			if (ch>=128) hangul[ch] = {};
+		}
+	};
+	for (auto &file:L.iwads) collect(file.name);
+	for (auto &file:L.mods) collect(file.name);
+	collect(L.message);
+	collect(L.lastError);
+	collect(L.extraArgs);
+	for (auto &entry:hangul)
+	{
+		auto &g=entry.second;
+		if (!fseek(f,sizeof font+(entry.first-0xac00)*g.size(),SEEK_SET))
+			fread(g.data(),1,g.size(),f);
+	}
 	fclose(f);
 }
 
@@ -854,9 +962,6 @@ static int ActivateSetting(Launcher &L, int i)
 {
 	switch (i)
 	{
-	case SET_FPS:
-		L.showFps = !L.showFps;
-		return 0;
 	case SET_BUILD:
 		if (!L.CanRun()) return 0;
 		L.build = true;
@@ -879,7 +984,7 @@ static int ActivateSetting(Launcher &L, int i)
 }
 
 // Which list row (or the RUN button) is under a touch point.
-enum { HIT_NONE, HIT_ROW, HIT_RUN, HIT_PANEL, HIT_FPS, HIT_ARGS, HIT_KEY, HIT_SETTINGS, HIT_SETROW };
+enum { HIT_NONE, HIT_ROW, HIT_RUN, HIT_PANEL, HIT_CLEAR, HIT_ARGS, HIT_KEY, HIT_SETTINGS, HIT_SETROW };
 static int HitTest(const Launcher &L, int tx, int ty, int &list, int &index)
 {
 	if (L.settings)
@@ -902,6 +1007,7 @@ static int HitTest(const Launcher &L, int tx, int ty, int &list, int &index)
 		}
 		return HIT_NONE;
 	}
+	if (tx>=CLEAR_X && tx<CLEAR_X+CLEAR_W && ty>=CLEAR_Y && ty<CLEAR_Y+CLEAR_H) return HIT_CLEAR;
 	if (tx >= ARGS_X && tx < ARGS_X + ARGS_W && ty >= ARGS_Y && ty < ARGS_Y + ARGS_H) return HIT_ARGS;
 	if (tx >= SET_X && tx < SET_X + SET_W && ty >= SET_Y && ty < SET_Y + SET_H) return HIT_SETTINGS;
 	if (tx >= RUN_X && tx < RUN_X + RUN_W && ty >= RUN_Y && ty < RUN_Y + RUN_H) return HIT_RUN;
@@ -960,7 +1066,28 @@ static const LoadStage LoadStages[] =
 static const int NumLoadStages = sizeof(LoadStages) / sizeof(LoadStages[0]);
 static const char LoadProfileFile[] = VITA_DATA_DIR "cache/loadtimes.txt";
 
-static DisplayBuffer LoadingBuffer;
+static DisplayBuffer LoadingBuffer, LoadingBack;
+static std::mutex LoadingDisplayLock;
+
+// Both buffers already contain the static loading screen. Never clear the
+// progress strip on the buffer being scanned out. Caller holds LoadingDisplayLock.
+static void PresentProgress(float fraction, const char *label)
+{
+	if (!LoadingBack.base) return;
+	fb = LoadingBack.base;
+	DrawLoadingProgress(fraction, label);
+	if (ShowBuffer(LoadingBack))
+	{
+		sceDisplayWaitVblankStart();
+		std::swap(LoadingBuffer, LoadingBack);
+	}
+}
+
+static void ReleaseLoadingBack()
+{
+	if (LoadingBack.uid >= 0) sceKernelFreeMemBlock(LoadingBack.uid);
+	LoadingBack = DisplayBuffer();
+}
 // Detached: if the engine dies during start-up the thread must not keep the
 // process from exiting (a joinable std::thread would call std::terminate).
 static std::atomic<bool> LoadingRunning(false);
@@ -1042,6 +1169,14 @@ static void SaveProfile()
 {
 	SceUInt64 total = NowUS() - LoadingStart;
 	if (total == 0) return;
+	Vita_Log("Loading to first frame: %.2f s", total/1e6);
+	SceUInt64 end = LoadingStart+total;
+	for (int i=NumLoadStages-1; i>=0; --i)
+	{
+		if (!StageStartUS[i]) continue;
+		Vita_Log("load %s %.1f ms", LoadStages[i].prefix ? LoadStages[i].prefix : "launcher", (end-StageStartUS[i])/1000.);
+		end = StageStartUS[i];
+	}
 	std::vector<std::string> keep;
 	if (FILE *f = fopen(LoadProfileFile, "r"))
 	{
@@ -1068,9 +1203,8 @@ static void SaveProfile()
 // Fraction done: where the current stage starts in the expected timeline,
 // plus how far into the stage its expected length says we are (held at 95%
 // of the stage, so a slow stage waits instead of running ahead).
-static float LoadingFraction()
+static float LoadingFraction(int k)
 {
-	int k = LoadingStage.load();
 	if (k >= NumLoadStages - 1) return 1;
 	float start = ExpectedStart[k];
 	int next = k + 1;
@@ -1097,13 +1231,17 @@ static void LoadingThreadMain()
 		}
 		else
 		{
-			f = LoadingFraction() * InitShare;
-			snprintf(label, sizeof label, "%s", LoadStages[LoadingStage.load()].label);
+			const int stage = LoadingStage.load();
+			f = LoadingFraction(stage) * InitShare;
+			snprintf(label, sizeof label, "%s", LoadStages[stage].label);
 		}
 		if (f < shown) f = shown;	// never move backwards
 		shown = f;
-		fb = LoadingBuffer.base;
-		DrawLoadingProgress(f, label);
+		{
+			std::lock_guard<std::mutex> lock(LoadingDisplayLock);
+			if (!LoadingBack.base || !LoadingRunning.load()) break;
+			PresentProgress(f, label);
+		}
 		sceKernelDelayThread(100 * 1000);
 	}
 	LoadingThreadDone = true;
@@ -1150,8 +1288,10 @@ void Vita_LoadingNotify(const char *text)
 			{
 				// Graphics start next and take over the screen: show the
 				// full bar now rather than at the thread's next redraw.
-				fb = LoadingBuffer.base;
-				if (fb) DrawLoadingProgress(1, LoadStages[i].label);
+				std::lock_guard<std::mutex> lock(LoadingDisplayLock);
+				PresentProgress(1, LoadStages[i].label);
+				// No launcher flips after this point. Return spare VRAM before vitaGL starts.
+				ReleaseLoadingBack();
 			}
 			return;
 		}
@@ -1162,7 +1302,8 @@ void Vita_LoadingDone()
 {
 	if (!LoadingRunning.load()) return;
 	LoadingRunning = false;
-	for (int i = 0; i < 100 && !LoadingThreadDone.load(); i++) sceKernelDelayThread(5 * 1000);
+	while (!LoadingThreadDone.load()) sceKernelDelayThread(5 * 1000);
+	ReleaseLoadingBack();
 	SaveProfile();
 	// vitaGL has put its first frame on screen; the launcher's buffer can go.
 	if (LoadingBuffer.uid >= 0)
@@ -1187,7 +1328,8 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 	Vita_Log("Launcher: %d IWAD(s), %d mod(s)", (int)L.iwads.size(), (int)L.mods.size());
 	fflush(stdout);	// the app may be closed from the launcher; keep what was logged
 
-	LoadFont();
+	VitaSndCache_StartScan();
+	LoadFont(L);
 
 	DisplayBuffer bufs[2];
 	if (!AllocDisplay(bufs[0]) || !AllocDisplay(bufs[1]))
@@ -1203,6 +1345,13 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 		sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 		sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 
+		SceTouchPanelInfo panel = {};
+		if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT,&panel)<0 || panel.maxDispX<=panel.minDispX || panel.maxDispY<=panel.minDispY)
+		{
+			panel.minDispX=panel.minDispY=0;
+			panel.maxDispX=1919;
+			panel.maxDispY=1087;
+		}
 		int back = 0;
 		unsigned int prevButtons = ~0u;	// ignore buttons held while the app starts
 		unsigned int repeatButton = 0;
@@ -1271,11 +1420,13 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 			}
 			else
 			{
-				if (pressed & SCE_CTRL_UP) L.MoveCursor(L.focus, -1);
-				if (pressed & SCE_CTRL_DOWN) L.MoveCursor(L.focus, +1);
-				if (pressed & (SCE_CTRL_LTRIGGER | SCE_CTRL_LEFT)) L.focus = 0;
-				if (pressed & (SCE_CTRL_RTRIGGER | SCE_CTRL_RIGHT)) L.focus = 1;
-				if (pressed & SCE_CTRL_CROSS) L.Activate(L.focus, L.list[L.focus].cursor);
+				if (pressed & SCE_CTRL_UP) L.Navigate(0,-1);
+				else if (pressed & SCE_CTRL_DOWN) L.Navigate(0,1);
+				else if (pressed & SCE_CTRL_LEFT) L.Navigate(-1,0);
+				else if (pressed & SCE_CTRL_RIGHT) L.Navigate(1,0);
+				if (pressed & SCE_CTRL_LTRIGGER) L.Focus(F_GAME);
+				if (pressed & SCE_CTRL_RTRIGGER) L.Focus(F_MODS);
+				if (pressed & SCE_CTRL_CROSS) run = L.Select();
 				if (pressed & SCE_CTRL_SQUARE) L.chosenMods.clear();
 				if (pressed & SCE_CTRL_CIRCLE) L.editing = true;
 				else if ((pressed & SCE_CTRL_START) && L.CanRun()) run = true;
@@ -1284,10 +1435,13 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 
 			// --- touch: tap selects (on release), drag scrolls ---
 			SceTouchData touch = {};
-			sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
-			if (touch.reportNum > 0)
+			int samples = sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+			if (samples<=0) {} // no sample is not a release
+			else if (touch.reportNum > 1) { dragging = touching = true; touchList = -1; }
+			else if (touch.reportNum > 0)
 			{
-				int tx = touch.report[0].x / 2, ty = touch.report[0].y / 2;	// panel is 1920x1088
+				int tx = (int(touch.report[0].x)-panel.minDispX)*SCR_W/(panel.maxDispX-panel.minDispX+1);
+				int ty = (int(touch.report[0].y)-panel.minDispY)*SCR_H/(panel.maxDispY-panel.minDispY+1);
 				if (!touching)
 				{
 					touching = true;
@@ -1305,6 +1459,9 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 					{
 						L.list[touchList].scroll = touchStartScroll - dy / ROW_H;
 						L.ClampScroll(touchList);
+						auto &ls = L.list[touchList];
+						ls.cursor = std::max(ls.scroll, std::min(ls.cursor, ls.scroll+VISIBLE_ROWS-1));
+						L.Focus(touchList);
 					}
 				}
 				lastX = tx;
@@ -1332,19 +1489,22 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 						L.PressKey(i);
 					}
 					else if (L.editing) {}
-					else if (hit == HIT_ARGS && touchHit == HIT_ARGS) L.editing = true;
-					else if (hit == HIT_SETTINGS && touchHit == HIT_SETTINGS) L.OpenSettings();
-					else if (hit == HIT_RUN && touchHit == HIT_RUN && L.CanRun()) run = true;
+					else if (hit == touchHit && (hit==HIT_ARGS || hit==HIT_SETTINGS || hit==HIT_RUN || hit==HIT_CLEAR))
+					{
+						L.Focus(hit==HIT_ARGS ? F_ARGS : hit==HIT_SETTINGS ? F_SETTINGS : hit==HIT_CLEAR ? F_CLEAR : F_RUN);
+						run = L.Select();
+					}
 					else if (hit == HIT_ROW && touchHit == HIT_ROW && l == touchHitList && i == touchIndex)
 					{
-						L.focus = l;
 						L.list[l].cursor = i;
-						L.Activate(l, i);
+						L.Focus(l);
+						L.Select();
 					}
-					else if (hit == HIT_PANEL) L.focus = l;
+					else if (hit == HIT_PANEL && touchHit==HIT_PANEL && l==touchHitList) L.Focus(l);
 				}
 			}
 
+			if (L.settings && !L.cacheKnown) L.cacheKnown = VitaSndCache_PeekStats(L.cacheSounds,L.cacheBytes);
 			fb = bufs[back].base;
 			if (run) DrawLoading(L);
 			else if (L.settings) DrawSettings(L);
@@ -1366,11 +1526,12 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 			return false;
 		}
 
-		// The buffer showing "Loading..." stays on screen (and allocated) until
-		// vitaGL takes over the display; the other one can go now. The progress
-		// bar keeps drawing into the one on screen.
-		sceKernelFreeMemBlock(bufs[back].uid);
+		// Keep both launcher buffers until the handoff to vitaGL. Draw the
+		// same background once on the hidden buffer, then update only the strip.
 		LoadingBuffer = bufs[back ^ 1];
+		LoadingBack = bufs[back];
+		fb = LoadingBack.base;
+		DrawLoading(L);
 		SaveSelection(L);
 	}
 
@@ -1394,8 +1555,7 @@ build_args:
 		args.push_back(L.mods[i].path);
 	}
 
-	args.push_back("+vid_fps");
-	args.push_back(L.showFps ? "1" : "0");
+	const size_t gameArgs = args.size();
 	// Last, so they can override anything above.
 	for (auto &a : SplitArgs(L.extraArgs)) args.push_back(a);
 	if (L.build) args.push_back("-vitabuildcache");
@@ -1408,9 +1568,9 @@ build_args:
 	{
 		// Loading times are remembered per game + mod combination.
 		uint64_t key = 1469598103934665603ull;
-		for (auto &a : args)
+		for (size_t i=0; i<gameArgs; ++i)
 		{
-			if (a == "+vid_fps") break;
+			const auto &a = args[i];
 			for (unsigned char c : a) { key ^= c; key *= 1099511628211ull; }
 			key ^= 0xFF; key *= 1099511628211ull;
 		}

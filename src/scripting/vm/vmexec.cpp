@@ -40,6 +40,7 @@
 #include "textures/textures.h"
 #include "math/cmath.h"
 #include "stats.h"
+#include "vita/vita_statclock.h"
 #include "vmintern.h"
 #include "types.h"
 
@@ -203,6 +204,24 @@ void VMFillParams(VMValue *params, VMFrame *callee, int numparam)
 	regd = regf = regs = rega = 0;
 	const uint8_t *reginfo = calleefunc->RegTypes;
 	assert(reginfo != nullptr);
+#ifdef __vita__
+	// Actor methods and state actions usually have just self, or
+	// self + state owner + state info. Keep the full type checks.
+	if (numparam == calleefunc->NumArgs && (numparam == 1 || numparam == 3) &&
+		reginfo[0] == REGT_POINTER && (numparam == 1 ||
+			(reginfo[1] == REGT_POINTER && reginfo[2] == REGT_POINTER)))
+	{
+		calleereg.a[0] = params[0].a;
+		if (numparam == 3)
+		{
+			calleereg.a[1] = params[1].a;
+			calleereg.a[2] = params[2].a;
+		}
+		extern unsigned VitaPointerCalls;
+		++VitaPointerCalls;
+		return;
+	}
+#endif
 	for (int i = 0; i < calleefunc->NumArgs; ++i, reginfo++)
 	{
 		// copy all parameters to the local registers.

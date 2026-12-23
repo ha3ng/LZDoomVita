@@ -1,4 +1,4 @@
-# LZDoom for PS Vita — v0.2.0
+# LZDoom for PS Vita — v0.3.0
 
 A port of [LZDoom](https://github.com/drfrag666/gzdoom) 3.88b to the PlayStation Vita,
 using SDL2 with the vitaGL backend. LZDoom's original readme is
@@ -8,7 +8,7 @@ using SDL2 with the vitaGL backend. LZDoom's original readme is
 
 ## Status
 
-- **Runs on a real Vita.** Tested with Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic.
+- **Hardware testing.** Earlier builds run Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic on a Vita. The 0.3.0 changes need a hardware test.
 - Rendering uses LZDoom's OpenGL **legacy (fixed-function) path** through vitaGL.
 - Sound uses OpenAL Soft, with libsndfile and mpg123 for music and sound files.
 - A launcher picks the game and mods. Quitting the game returns to the launcher.
@@ -47,6 +47,7 @@ The first start creates the rest of `ux0:data/lzdoom/`:
 | `launcher.cfg` | The launcher's last choice |
 | `saves/`, `screenshots/` | Saved games and screenshots |
 | `cache/sounds.pak` | Decoded sounds (see below) |
+| `cache/png-index.bin` | PNG metadata for faster repeat launches. Rebuilt if missing or corrupt. |
 | `lzdoom.log` | Engine output. The two runs before are kept as `lzdoom-prev.log` and `lzdoom-prev2.log` |
 | `error.txt` | The last fatal error, if any |
 
@@ -74,18 +75,25 @@ To update, install the new VPK over the old one. Your files in `ux0:data/lzdoom/
 | Select | Settings |
 | Start | Run |
 
-The launcher also works by touch: tap a row to select it, drag a list to scroll,
-and tap **RUN** or **SETTINGS**.
+Use Up from the first game to reach **Settings**, or Up from the first mod
+to reach **Clear all**. Down from the end of a list reaches **Args** or **Run**.
+Cross activates the focused control. You can also tap any action, setting,
+file or keyboard key. Drag a list to scroll without changing the selection.
+The launcher uses Pretendard and supports precomposed Hangul in file names.
 
 ### Settings
 
 ![Settings](docs/vita-launcher-settings.png)
 
-- **FPS counter**: shows frames per second while you play.
+The launcher checks the sound pack on another core. The sound count and
+size appear when the scan finishes. Opening Settings again reuses this result.
+The game also reuses the index if the pack size and timestamp still match.
+
+- **Back** returns to the file lists.
 - **Build sound cache**: loads the selected game and mods and decodes all of their
   compressed sounds into `cache/sounds.pak`, then returns to the launcher.
   A big mod can take a few minutes the first time. Sounds already in the cache are skipped.
-- **Delete sound cache**: removes `cache/sounds.pak`. Press Cross twice to confirm.
+- **Delete sound cache**: removes `cache/sounds.pak`. Tap twice or press Cross twice to confirm.
 - **Quit LZDoom**: goes back to the LiveArea.
 
 ### Skipping the launcher
@@ -140,11 +148,11 @@ The Vita's CPU is the limit, especially with Brutal Doom and other big mods.
 2. **Keep *Preload level textures* on** (the default). Levels take a little longer to load,
    but textures don't stutter in while you play. It also preloads every 3D model texture
    of the mods (broken windows, blood pools, bullet holes).
-3. **Turn *Dynamic lights* off** if big fights get slow. Explosions and muzzle flashes cost
+3. **Check that *Dynamic lights* is off** if big fights get slow. Explosions and muzzle flashes cost
    the most.
 4. **Keep *Rippling liquids* off** (the default). The effect is drawn by the CPU.
 5. **Close other apps** before starting LZDoom, so it gets as much memory as possible.
-6. Turn on the **FPS counter** in the launcher's settings to see what helps.
+6. Turn on **Show FPS counter** under *Options > PS Vita Options* to see what helps.
 
 The port already runs the Vita at its highest clocks (CPU 444 MHz, GPU 222 MHz).
 
@@ -154,7 +162,9 @@ These are in *Options > PS Vita Options* in the game:
 
 | Option | Default | What it does |
 |---|---|---|
-| Dynamic lights | On | Turning it off helps most in big explosions. |
+| Dynamic lights | Off on fresh installs | Turning it off helps most in big explosions. |
+| Trim transparent sprite corners | On | Skip fully transparent corners of large translucent sprites in one triangle strip with nearest or bilinear filtering. Disable to compare GPU time. |
+| Preload map effects and sounds | On | Start with actors present on the map and explicitly precached classes. Follow static class and sound arguments in state actions, drops, inherited states and random sound groups across loaded mods. Runtime-generated names use normal loading. |
 | Preload level textures | On | Uploads a level's textures while it loads, so they don't stutter in later. |
 | Cache decoded sounds | On | Decodes compressed sounds in the background and keeps them in `cache/sounds.pak`, so the first explosion doesn't stall. |
 | Load sprites in background | On | Reads a sprite seen for the first time on another CPU core. The sprite can appear a frame or two late instead of stopping the game. |
@@ -162,8 +172,70 @@ These are in *Options > PS Vita Options* in the game:
 | Rippling liquids | Off | The warped-texture effect. Costly on the Vita's CPU. |
 | Gyro aiming | Off | Turning or tilting the Vita turns the view. |
 | Gyro sensitivity | 1.0 | At 1.0 the view turns as far as the Vita does. |
-| Show FPS counter | Off | Same as the launcher's setting. |
+| 60 Hz frame pacing | On | Uses the existing r_ticstability setting. Sleeps only for time left before the next draw during uncapped gameplay. |
+| Show FPS counter | Off | Saved in the game configuration. The launcher leaves it alone. |
 | Log slow frames | Off | Writes slow frames to `lzdoom.log`, for bug reports. Costs speed. |
+| Cull offscreen sprites | On | Skip offscreen sprites, flat blood pools and wall decals in the main view. Disable to check for missing sprites. |
+| Log frame stats (300 frames) | Off | Session only. Writes one performance summary per 300 gameplay frames. |
+
+The map preloader follows up to three levels of actor references and four
+direct script calls per state action. It never runs actions to predict their
+results. Selection uses the loaded classes and the engine's resolved sprite
+and sound tables. The old vita_blastcache setting controls this option.
+
+Optional images require level texture preloading. The loader stops starting
+new uploads at 1.5 seconds, 384 images or 11 MiB of estimated RGBA data.
+Extra audio reads stop at 0.9 seconds, 48 attempts or 2 MiB of source data.
+These estimates exclude driver overhead and decoded audio. Individual reads
+can finish after the deadline. See map assets, map sprites and map audio in
+lzdoom.log for the actual work performed.
+
+### First and subsequent launches
+
+During texture setup the port records PNG headers for eligible PK3 entries,
+keyed by the archive CRC and uncompressed length. The index is limited to
+8 MiB and released from memory after setup. Actual pixels and palettes
+still come from the original game files. The first launch builds the index.
+The sound cache controls do not remove the PNG index.
+
+After returning to the launcher, read `ux0:data/lzdoom/lzdoom-prev.log`.
+Compare `Loading to first frame`, `load Texman.Init`, `Scripts (ms)`,
+`PNG index` and `Sound index` for the same game and mods across two launches.
+
+The 2D title and its menu target 60 Hz while page timers keep the normal
+35 Hz game clock. An explicit cl_capfps limit still takes precedence.
+After 120 title frames the log reports title FPS and game ticks per second
+once per launch, independently of the gameplay statistics option.
+
+### Measuring a heavy mod on Vita
+
+On upgrades, saved lighting settings take precedence. For a speed test, turn
+Dynamic lights and Log slow frames off, build the sound cache and enable Log
+frame stats. Replay the same fight from the same save with the same mod load order.
+Keep cold and warmed runs separate. Compare several 300-frame windows from
+`ux0:data/lzdoom/lzdoom.log`. Pausing or opening the menu restarts the window.
+
+Each `perf` line reports throughput, mean and 95th percentile frame duration,
+and the number of intervals longer than 16667 microseconds. The timings
+for game ticks, drawing excluding swap, GPU wait, swap and pacing sleep
+are averages in ms. They exclude some input and background work.
+The maximum interval and count over 33.33 ms help identify hitches.
+The zeroTic and multiTic counts distinguish interpolation frames from
+catch-up frames. zeroMean gives the mean interval for interpolation frames.
+The paced flag indicates whether pacing was active at the end of the window.
+These intervals measure engine frames. Physical scanout timing can differ.
+Each summary skips the interval containing its own log write.
+The trend fields report process uptime in seconds, map ticks, sampled actor
+totals (including stationary actors with indefinite states and corpses),
+impact decals and mean translucent draw items. Spawn, texture and sound
+counts cover the window. allocKB tracks engine allocations reported by GC,
+while spriteKB and pending describe the background sprite reader.
+The culled counters count rejected sprite submissions, whole decal wall lists
+and individual marks over the window, including repeated views of one object.
+Compare the same viewpoint after combat has settled at different times.
+These counters exclude some native allocations and do not measure total VRAM.
+A 60 fps target allows roughly 16.67 ms per frame. Check p95 and missed
+intervals alongside average fps. This build has no measured Vita fps guarantee.
 
 ## Building
 
@@ -206,7 +278,15 @@ All Vita changes are marked `[Vita]` in the source.
 - `CMakeLists.txt`: builds without `-ffast-math`, which breaks line hit tests (glass, doors).
 - Small fixes for GCC 15/newlib (`libraries/gdtoa`, `libraries/lzma`, `src/cmdlib.cpp`, ...).
 
+The launcher font atlas is included. To regenerate it, run
+`python3 src/vita/make_launcher_font.py <font-directory>` with Pillow and
+the original Pretendard Regular and Bold TTF files.
+
 ## License
+
+The launcher glyphs are rendered from Pretendard by Kil Hyung-jin, distributed
+under the [SIL Open Font License 1.1](src/vita/Pretendard-LICENSE.txt).
+
 
 LZDoom for PS Vita uses the same license as LZDoom: GPLv3. See [docs/licenses](docs/licenses).
 Doom, Heretic and Hexen game data are not included. Use your own copies or Freedoom.

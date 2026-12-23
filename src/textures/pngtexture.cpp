@@ -41,6 +41,9 @@
 #include "bitmap.h"
 #include "v_palette.h"
 #include "textures/textures.h"
+#ifdef __vita__
+bool Vita_CopySpriteRows(int lump, unsigned width, unsigned height, unsigned color, uint8_t *out, unsigned bytes);
+#endif
 
 //==========================================================================
 //
@@ -75,6 +78,11 @@ protected:
 	int PaletteSize = 0;
 	uint32_t StartOfIDAT = 0;
 	uint32_t StartOfPalette = 0;
+#ifdef __vita__
+	// Only MakeTexture needs conversion to the game's 8-bit palette. The GL
+	// true-color path reads the original palette directly from the source.
+	uint8_t transparent[32] = {};
+#endif
 };
 
 
@@ -197,11 +205,13 @@ FPNGTexture::FPNGTexture (FileReader &lump, int lumpnum, const FString &filename
 : FWorldTexture(NULL, lumpnum), SourceFile(filename),
   BitDepth(depth), ColorType(colortype), Interlace(interlace), HaveTrans(false)
 {
+#ifndef __vita__
 	union
 	{
 		uint32_t palette[256];
 		uint8_t pngpal[256][3];
 	} p;
+#endif
 	uint8_t trans[256];
 	uint32_t len, id;
 	int i;
@@ -259,15 +269,21 @@ FPNGTexture::FPNGTexture (FileReader &lump, int lumpnum, const FString &filename
 		case MAKE_ID('P','L','T','E'):
 			PaletteSize = MIN<int> (len / 3, 256);
 			StartOfPalette = (uint32_t)lump.Tell();
+#ifdef __vita__
+			lump.Seek(PaletteSize * 3, FileReader::SeekCur);
+#else
 			lump.Read (p.pngpal, PaletteSize * 3);
+#endif
 			if (PaletteSize * 3 != (int)len)
 			{
 				lump.Seek (len - PaletteSize * 3, FileReader::SeekCur);
 			}
+#ifndef __vita__
 			for (i = PaletteSize - 1; i >= 0; --i)
 			{
 				p.palette[i] = MAKERGB(p.pngpal[i][0], p.pngpal[i][1], p.pngpal[i][2]);
 			}
+#endif
 			break;
 
 		case MAKE_ID('t','R','N','S'):
@@ -308,14 +324,20 @@ FPNGTexture::FPNGTexture (FileReader &lump, int lumpnum, const FString &filename
 		break;
 
 	case 3:		// Paletted
+#ifndef __vita__
 		PaletteMap = new uint8_t[PaletteSize];
 		GPalette.MakeRemap (p.palette, PaletteMap, trans, PaletteSize);
+#endif
 		for (i = 0; i < PaletteSize; ++i)
 		{
 			if (trans[i] == 0)
 			{
 				bMasked = true;
+#ifdef __vita__
+				transparent[i/8] |= 1u << (i%8);
+#else
 				PaletteMap[i] = 0;
+#endif
 			}
 		}
 		break;
@@ -410,6 +432,22 @@ uint8_t *FPNGTexture::MakeTexture (FRenderStyle style)
 		lump = &fr;
 	}
 
+#ifdef __vita__
+	if (ColorType == 3 && !PaletteMap)
+	{
+		uint8_t rgb[256][3] = {}, useful[256];
+		uint32_t colors[256];
+		lump->Seek(StartOfPalette, FileReader::SeekSet);
+		lump->Read(rgb, PaletteSize*3);
+		for (int i=0; i<PaletteSize; ++i)
+		{
+			colors[i] = MAKERGB(rgb[i][0], rgb[i][1], rgb[i][2]);
+			useful[i] = !(transparent[i/8] & (1u << (i%8)));
+		}
+		PaletteMap = new uint8_t[256]();
+		GPalette.MakeRemap(colors, PaletteMap, useful, PaletteSize);
+	}
+#endif
 	auto Pixels = new uint8_t[Width*Height];
 	if (StartOfIDAT == 0)
 	{
@@ -424,7 +462,10 @@ uint8_t *FPNGTexture::MakeTexture (FRenderStyle style)
 
 		if (ColorType == 0 || ColorType == 3)	/* Grayscale and paletted */
 		{
-			M_ReadIDAT (*lump, Pixels, Width, Height, Width, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
+#ifdef __vita__
+			if (BitDepth != 8 || Interlace || !Vita_CopySpriteRows(SourceLump, Width, Height, ColorType, Pixels, Width*Height))
+#endif
+				M_ReadIDAT (*lump, Pixels, Width, Height, Width, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
 
 			if (Width == Height)
 			{
@@ -472,7 +513,10 @@ uint8_t *FPNGTexture::MakeTexture (FRenderStyle style)
 			uint8_t *in, *out;
 			int x, y, pitch, backstep;
 
-			M_ReadIDAT (*lump, tempix, Width, Height, Width*bytesPerPixel, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
+#ifdef __vita__
+			if (BitDepth != 8 || Interlace || !Vita_CopySpriteRows(SourceLump, Width, Height, ColorType, tempix, Width*bytesPerPixel*Height))
+#endif
+				M_ReadIDAT (*lump, tempix, Width, Height, Width*bytesPerPixel, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
 			in = tempix;
 			out = Pixels;
 
@@ -579,13 +623,30 @@ int FPNGTexture::CopyTrueColorPixels(FBitmap *bmp, int x, int y, int rotate, FCo
 			break;
 
 		case MAKE_ID('P','L','T','E'):
+		{
+#ifdef __vita__
+			// One memory-reader call instead of up to 768 per sprite conversion.
+			uint8_t palette[256][3] = {};
+			if ((unsigned)PaletteSize > 256 || len < (unsigned)PaletteSize*3) return 0;
+			lump->Read(palette, PaletteSize*3);
+#endif
 			for(int i = 0; i < PaletteSize; i++)
 			{
+#ifdef __vita__
+				pe[i].r = palette[i][0];
+				pe[i].g = palette[i][1];
+				pe[i].b = palette[i][2];
+#else
 				pe[i].r = lump->ReadUInt8();
 				pe[i].g = lump->ReadUInt8();
 				pe[i].b = lump->ReadUInt8();
+#endif
 			}
+#ifdef __vita__
+			if (len > (unsigned)PaletteSize*3) lump->Seek(len - PaletteSize*3, FileReader::SeekCur);
+#endif
 			break;
+		}
 
 		case MAKE_ID('t','R','N','S'):
 			if (ColorType == 3)
@@ -620,7 +681,10 @@ int FPNGTexture::CopyTrueColorPixels(FBitmap *bmp, int x, int y, int rotate, FCo
 	lump->Seek (StartOfIDAT, FileReader::SeekSet);
 	lump->Read(&len, 4);
 	lump->Read(&id, 4);
-	M_ReadIDAT (*lump, Pixels, Width, Height, pixwidth, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
+#ifdef __vita__
+	if (BitDepth != 8 || Interlace || !Vita_CopySpriteRows(SourceLump, Width, Height, ColorType, Pixels, pixwidth*Height))
+#endif
+		M_ReadIDAT (*lump, Pixels, Width, Height, pixwidth, BitDepth, ColorType, Interlace, BigLong((unsigned int)len));
 
 	switch (ColorType)
 	{

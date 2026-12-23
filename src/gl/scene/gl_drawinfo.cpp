@@ -824,10 +824,44 @@ void GLDrawList::DoDrawSorted(SortNode * head)
 //
 //
 //==========================================================================
+#ifdef __vita__
+struct VitaSpriteKey
+{
+	float depth;
+	int index, item;
+};
+#endif
 void GLDrawList::DrawSorted()
 {
 	if (drawitems.Size()==0) return;
 
+#ifdef __vita__
+	// A list without geometry cannot split a sprite. Sort compact keys in
+	// the original item order and leave the draw list itself untouched.
+	static TArray<VitaSpriteKey> keys;
+	const bool onlySprites = !sorted && !walls.Size() && !flats.Size() &&
+		sprites.Size() == drawitems.Size();
+	if (onlySprites)
+	{
+		VITA_PROF(VitaProfTransSort);
+		keys.Resize(drawitems.Size());
+		for (unsigned i = 0; i < drawitems.Size(); ++i)
+		{
+			const auto &s = sprites[drawitems[i].index];
+			keys[i] = {s.depth, s.index, int(i)};
+		}
+		const bool reverse = !!(i_compatflags & COMPATF_SPRITESORT);
+		std::sort(keys.begin(), keys.end(), [reverse](const VitaSpriteKey &a, const VitaSpriteKey &b)
+		{
+			if (a.depth < b.depth) return false;
+			if (a.depth > b.depth) return true;
+			return reverse ? a.index > b.index : a.index < b.index;
+		});
+		extern unsigned VitaSortSprites;
+		VitaSortSprites += keys.Size();
+	}
+	else
+#endif
 	if (!sorted)
 	{
 		VITA_PROF(VitaProfTransSort);
@@ -842,7 +876,14 @@ void GLDrawList::DrawSorted()
 		glEnable(GL_CLIP_DISTANCE1);
 		glEnable(GL_CLIP_DISTANCE2);
 	}
-	DoDrawSorted(sorted);
+#ifdef __vita__
+	if (onlySprites)
+	{
+		for (const auto &key : keys) DoDraw(GLPASS_TRANSLUCENT, key.item, true);
+	}
+	else
+#endif
+		DoDrawSorted(sorted);
 	if (!(gl.flags & RFL_NO_CLIP_PLANES))
 	{
 		glDisable(GL_CLIP_DISTANCE1);

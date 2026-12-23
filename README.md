@@ -8,7 +8,7 @@ using SDL2 with the vitaGL backend. LZDoom's original readme is
 
 ## Status
 
-- **Hardware testing.** Earlier builds run Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic on a Vita. The 0.3.1 sky rendering fix still needs testing on a Vita.
+- **Hardware testing.** Earlier builds run Doom, Doom II, Heretic, Brutal Doom and Brutal Heretic on a Vita.
 - Rendering uses LZDoom's OpenGL **legacy (fixed-function) path** through vitaGL.
 - Sound uses OpenAL Soft, with libsndfile and mpg123 for music and sound files.
 - A launcher picks the game and mods. Quitting the game returns to the launcher.

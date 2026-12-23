@@ -28,7 +28,7 @@ It also addresses missing sky textures and a crash during screen transitions.
 
 ## Known issues
 
-- The sky and screen transition fixes still need confirmation on PS Vita
+- The screen transition fix still needs confirmation on PS Vita
   hardware.
 - Large fights in mods like Brutal Doom can still drop below 60 fps.
   Some effects may stutter the first time they appear.

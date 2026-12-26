@@ -1842,6 +1842,7 @@ int SoundEngine::VitaBuildCache(void (*progress)(int done, int total))
 	VitaSndCache_BuildBegin();
 	for (int n = 0; n < total; n++)
 	{
+		if (!VitaSndCache_CanAppend()) break;
 		sfxinfo_t &sfx = S_sfx[todo[n]];
 		auto data = ReadSound(sfx.lumpnum);
 		if (VitaSndCache_IsCompressed(data.Data(), data.Size()))

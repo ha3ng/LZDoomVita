@@ -29,6 +29,7 @@
 #ifdef __vita__
 #include "vita/vita_system.h"
 #include "vita/vita_launcher.h"
+#include "vita/vita_guard.h"
 #endif
 #include "i_system.h"
 #include "version.h"
@@ -116,6 +117,7 @@ void I_PrintStr(const char *cp)
 {
 #ifdef __vita__
 	Vita_LoadingNotify(cp);	// [Vita] start-up stages move the loading bar
+	if (!Vita_CanWrite()) return;
 #endif
 	// Strip out any color escape sequences before writing to debug output
 	TArray<char> copy(strlen(cp) + 1, true);
@@ -137,7 +139,11 @@ void I_PrintStr(const char *cp)
 	*dstp = 0;
 
 	fputs(copy.Data(), stdout);
+#ifdef __vita__
+	if (ferror(stdout)) Vita_CardError();
+#else
 	fflush(stdout);
+#endif
 }
 
 int I_PickIWad (WadStuff *wads, int numwads, bool showwin, int defaultiwad)

@@ -4,6 +4,7 @@
 
 #include "gl/system/gl_system.h"
 #include "vita/vita_system.h"
+#include "vita/vita_guard.h"
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
 
@@ -73,9 +74,12 @@ void Vita_ProfSetMainThread() { MainThread = sceKernelGetThreadId(); }
 extern "C" int __real_sceIoRead(SceUID fd, void *data, SceSize size);
 extern "C" int __wrap_sceIoRead(SceUID fd, void *data, SceSize size)
 {
-	if (!VitaProfEnabled || sceKernelGetThreadId() != MainThread) return __real_sceIoRead(fd, data, size);
-	unsigned long long t = Vita_TimeUS();
+	bool profile = VitaProfEnabled && sceKernelGetThreadId() == MainThread;
+	unsigned long long t = profile ? Vita_TimeUS() : 0;
 	int r = __real_sceIoRead(fd, data, size);
+	// A device I/O error is different from EOF or a missing optional file.
+	if ((unsigned)r == 0x80010005u) Vita_CardError();
+	if (!profile) return r;
 	VitaProfIO.us += Vita_TimeUS() - t;
 	VitaProfIO.count++;
 	if (r > 0) VitaProfIOBytes += r;

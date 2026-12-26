@@ -76,6 +76,7 @@
 #include "d_main.h"
 #ifdef __vita__
 #include "vita/vita_system.h"
+#include "vita/vita_guard.h"
 #include "vita/vita_soundcache.h"
 #include "vita/vita_launcher.h"
 #include "vita/vita_framewindow.h"
@@ -1153,6 +1154,13 @@ void D_DoomLoop ()
 		try
 		{
 #ifdef __vita__
+			if (Vita_Paused()) { sceKernelDelayThread(20000); continue; }
+			static bool storageWarning = false;
+			if (!storageWarning && !Vita_CardOK())
+			{
+				storageWarning = true;
+				Printf("Storage error. Cache and settings writes stopped.\n");
+			}
 			unsigned long long slept = 0;
 			const int previousTic = gametic;
 #endif
@@ -3220,6 +3228,11 @@ static void Vita_BuildProgress(int done, int total)
 
 void Vita_BuildSoundCache()
 {
+	if (!VitaSndPrefetchEnabled)
+	{
+		Vita_SetLauncherMessage("Enable Cache decoded sounds in PS Vita Options first.");
+		Vita_QuitProcess(0);
+	}
 	Vita_Log("Building the sound cache");
 	unsigned long long start = Vita_TimeUS();
 	int added = soundEngine ? soundEngine->VitaBuildCache(Vita_BuildProgress) : 0;
@@ -3230,6 +3243,8 @@ void Vita_BuildSoundCache()
 	char msg[160];
 	snprintf(msg, sizeof msg, "Sound cache built: %d sounds added in %d s (%d in all, %.0f MB).",
 		added, seconds, sounds, bytes / (1024.0 * 1024.0));
+	if (!VitaSndCache_CanAppend())
+		snprintf(msg, sizeof msg, "Sound cache stopped. Check storage and available space.");
 	Vita_Log("%s", msg);
 	Vita_SetLauncherMessage(msg);
 	Vita_QuitProcess(0);

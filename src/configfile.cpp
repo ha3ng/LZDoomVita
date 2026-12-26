@@ -38,6 +38,9 @@
 
 #include "doomtype.h"
 #include "configfile.h"
+#ifdef __vita__
+#include "vita/vita_guard.h"
+#endif
 #include "files.h"
 #include "m_random.h"
 
@@ -812,7 +815,13 @@ bool FConfigFile::WriteConfigFile () const
 		return true;
 	}
 
+#ifdef __vita__
+	if (!Vita_CanWrite()) return false;
+	BufferWriter buffer;
+	FileWriter *file = &buffer;
+#else
 	FileWriter *file = FileWriter::Open (PathName);
+#endif
 	FConfigSection *section;
 	FConfigEntry *entry;
 
@@ -847,8 +856,13 @@ bool FConfigFile::WriteConfigFile () const
 		section = section->Next;
 		file->Write ("\n", 1);
 	}
+#ifdef __vita__
+	auto bytes = buffer.GetBuffer();
+	return bytes->Size() && Vita_CommitFile(PathName.GetChars(), bytes->Data(), bytes->Size());
+#else
 	delete file;
 	return true;
+#endif
 }
 
 //====================================================================

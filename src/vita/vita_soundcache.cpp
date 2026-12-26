@@ -27,6 +27,7 @@
 
 #include "vita_soundcache.h"
 #include "vita_system.h"
+#include "vita/vita_guard.h"
 
 #ifndef VITA_DATA_DIR
 #define VITA_DATA_DIR "ux0:data/lzdoom/"
@@ -71,7 +72,12 @@ struct Job
 	VitaPcm pcm;
 };
 
-bool VitaSndPrefetchEnabled = true;
+std::atomic<bool> VitaSndPrefetchEnabled{true};
+static std::atomic<bool> packReadOnly{false};
+bool VitaSndCache_CanAppend()
+{
+	return VitaSndPrefetchEnabled && !packReadOnly && Vita_CanWrite();
+}
 
 static VitaPcmDecoder Decoder;
 static std::mutex Lock;
@@ -122,7 +128,7 @@ struct PackScan
 	std::unordered_set<uint64_t> failed;
 	long long end = 0, valid = 0;
 	SceIoStat stamp = {};
-	bool reusable = false;
+	bool reusable = false, missing = false;
 	std::thread worker;
 	std::atomic<bool> ready{false}, cancel{false};
 	void Stop()
@@ -146,9 +152,18 @@ static void ScanPack()
 	scan.sounds.clear();
 	scan.failed.clear();
 	scan.end = scan.valid = 0;
-	scan.reusable = false;
+	scan.reusable = scan.missing = false;
+	if (!Vita_CanWrite()) return;
 	SceUID fd = sceIoOpen(PackFile, SCE_O_RDONLY, 0);
-	if (fd < 0) return;
+	if (fd < 0)
+	{
+		// Only a missing file is a fresh cache. Never overwrite a pack
+		// whose directory or header could not be read.
+		scan.missing = (unsigned)fd == 0x80010002u; // SCE_ERROR_ERRNO_ENOENT
+		if (!scan.missing) Vita_CardError();
+		return;
+	}
+	unsigned generation = Vita_ResumeGeneration();
 	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
 	scan.end = end;
 	bool ok = sceIoGetstat(PackFile, &scan.stamp)==0 && scan.stamp.st_size==end;
@@ -159,6 +174,7 @@ static void ScanPack()
 		ok = (sceIoLseek(fd, 0, SCE_SEEK_SET)==0 && ReadAll(fd, &h, sizeof h)) && ok;
 	while (!scan.cancel && pos + (long long)sizeof h + 4 <= end && h.magic == RecordMagic)
 	{
+		if (Vita_Paused() || generation != Vita_ResumeGeneration()) { ok = false; break; }
 		long long dataPos = pos + sizeof h;
 		long long next = dataPos + h.dataSize + 4;
 		if (next > end) break;
@@ -177,9 +193,15 @@ static void ScanPack()
 		pos = next;
 		h = tail.header;
 	}
-	sceIoClose(fd);
+	if (sceIoClose(fd) < 0) ok = false;
+	// A short final record can follow an interrupted append. A complete
+	// record with a broken header or commit marker is not a safe append point.
+	bool invalid = pos + (long long)sizeof h + 4 <= end &&
+		(h.magic != RecordMagic || pos + (long long)sizeof h + h.dataSize + 4 <= end);
+	if (!ok && !scan.cancel && !Vita_Paused() && generation == Vita_ResumeGeneration())
+		Vita_CardError();
 	scan.valid = pos;
-	scan.reusable = ok && !scan.cancel;
+	scan.reusable = ok && !invalid && !scan.cancel && generation == Vita_ResumeGeneration();
 }
 
 void VitaSndCache_StartScan()
@@ -208,9 +230,11 @@ void VitaSndCache_StartScan()
 static bool AppendRecord(uint64_t key, const VitaPcm *pcm, Entry &out, bool sync = true)
 {
 	std::lock_guard<std::mutex> wl(WriteLock);
-	if (AppendPos >= MaxPackSize) return false;
-	SceUID fd = sceIoOpen(PackFile, SCE_O_WRONLY | SCE_O_CREAT, 0666);
-	if (fd < 0) return false;
+	if (!VitaSndCache_CanAppend()) return false;
+	const long long length = sizeof(RecordHeader) + 4 + (pcm ? pcm->data.size() : 0);
+	if (AppendPos > MaxPackSize - length) { packReadOnly = true; return false; }
+	SceUID fd = sceIoOpen(PackFile, SCE_O_WRONLY | (AppendPos == 0 ? SCE_O_CREAT : 0), 0666);
+	if (fd < 0) { Vita_CardError(); return false; }
 	RecordHeader h = {};
 	h.magic = RecordMagic;
 	h.keyLo = (uint32_t)key;
@@ -225,13 +249,16 @@ static bool AppendRecord(uint64_t key, const VitaPcm *pcm, Entry &out, bool sync
 		h.dataSize = (uint32_t)pcm->data.size();
 		h.checksum = Checksum(pcm->data.data(), pcm->data.size());
 	}
-	bool ok = sceIoLseek(fd, AppendPos, SCE_SEEK_SET) == AppendPos &&
+	// A resumed process must not seek past a truncated or missing pack.
+	long long end = sceIoLseek(fd, 0, SCE_SEEK_END);
+	bool ok = end >= AppendPos && (!scan.missing || AppendPos != 0 || end == 0) &&
+		sceIoLseek(fd, AppendPos, SCE_SEEK_SET) == AppendPos &&
 		WriteAll(fd, &h, sizeof h) &&
 		(!pcm || WriteAll(fd, pcm->data.data(), (unsigned)pcm->data.size()));
 	if (ok) ok = WriteAll(fd, &CommitMagic, 4);
 	if (ok && sync) ok = sceIoSyncByFd(fd, 0) >= 0;
-	sceIoClose(fd);
-	if (!ok) return false;	// the next record overwrites what was written
+	if (sceIoClose(fd) < 0) ok = false;
+	if (!ok) { Vita_CardError(); return false; }
 	out.h = h;
 	out.dataPos = AppendPos + sizeof h;
 	AppendPos += sizeof h + h.dataSize + 4;
@@ -257,7 +284,9 @@ static void WorkerMain()
 
 		VitaPcm decoded;
 		const VitaPcm *pcm = &job.pcm;
-		if (job.decode)
+		const bool allowed = VitaSndCache_CanAppend();
+		if (!allowed) pcm = nullptr;
+		else if (job.decode)
 		{
 			bool good = Decoder && Decoder(job.compressed.data(), (int)job.compressed.size(), decoded);
 			job.compressed.clear();
@@ -272,7 +301,7 @@ static void WorkerMain()
 			quitting = Quit;
 		}
 		Entry entry;
-		bool ok = !quitting && AppendRecord(job.key, pcm, entry);
+		bool ok = allowed && !quitting && AppendRecord(job.key, pcm, entry);
 
 		std::unique_lock<std::mutex> lock(Lock);
 		Queued.erase(job.key);
@@ -293,17 +322,20 @@ void VitaSndCache_Init(VitaPcmDecoder decoder)
 {
 	if (Started) return;
 	Decoder = decoder;
-	sceIoMkdir(VITA_DATA_DIR "cache", 0777);
+	// Vita_Init already created the cache directory before scanning.
 	auto start = Vita_TimeUS();
 	if (scan.worker.joinable()) scan.worker.join();
 	bool reused = SamePack();
 	scan.cancel = false;
 	if (!reused) ScanPack();
+	// Stay read-only after a failed scan. Never overwrite an unknown tail.
+	packReadOnly = !scan.reusable && !scan.missing;
 	OnCard = std::move(scan.sounds);
 	Failed = std::move(scan.failed);
 	AppendPos = scan.valid;
 	scan.reusable = false;
-	if (scan.valid < scan.end) Vita_Log("Sound cache: ignoring %lld bytes of an interrupted write", scan.end-scan.valid);
+	if (packReadOnly) Vita_Log("Sound cache read-only after an incomplete or invalid scan");
+	else if (scan.valid < scan.end) Vita_Log("Sound cache: ignoring %lld bytes of an interrupted write", scan.end-scan.valid);
 	Vita_Log("Sound index: %s, main thread %.1f ms", reused ? "reused" : "scanned", (Vita_TimeUS()-start)/1000.);
 	Vita_Log("Sound cache: %d decoded sounds on the card (%d undecodable)", (int)OnCard.size(), (int)Failed.size());
 	Quit = false;
@@ -358,7 +390,7 @@ bool VitaSndCache_Known(uint64_t key)
 bool VitaSndCache_Idle()
 {
 	std::lock_guard<std::mutex> lock(Lock);
-	return Started && !Busy && Jobs.empty();
+	return Started && VitaSndCache_CanAppend() && !Busy && Jobs.empty();
 }
 
 // --- Reads ahead of time ---------------------------------------------------
@@ -456,6 +488,7 @@ bool VitaSndCache_Read(uint64_t key, VitaPcm &out)
 
 static bool ReadFromCard(uint64_t key, VitaPcm &out)
 {
+	if (!Vita_CanWrite()) return false;
 	Entry e;
 	{
 		std::lock_guard<std::mutex> lock(Lock);
@@ -473,12 +506,13 @@ static bool ReadFromCard(uint64_t key, VitaPcm &out)
 		out.loopStart = e.h.loopStart;
 		out.loopEnd = e.h.loopEnd;
 		out.data.resize(e.h.dataSize);
-		ok = sceIoLseek(fd, e.dataPos, SCE_SEEK_SET) == e.dataPos && ReadAll(fd, out.data.data(), e.h.dataSize) &&
-			Checksum(out.data.data(), out.data.size()) == e.h.checksum;
-		sceIoClose(fd);
+		ok = sceIoLseek(fd, e.dataPos, SCE_SEEK_SET) == e.dataPos && ReadAll(fd, out.data.data(), e.h.dataSize);
+		if (sceIoClose(fd) < 0) ok = false;
 	}
-	if (!ok)
+	if (!ok) Vita_CardError();
+	if (!ok || Checksum(out.data.data(), out.data.size()) != e.h.checksum)
 	{
+		packReadOnly = true;
 		// Unreadable: decode it normally from now on.
 		out.data.clear();
 		std::lock_guard<std::mutex> lock(Lock);
@@ -490,7 +524,7 @@ static bool ReadFromCard(uint64_t key, VitaPcm &out)
 
 static void Push(Job &&job)
 {
-	if (!Started) return;
+	if (!Started || !VitaSndCache_CanAppend()) return;
 	{
 		std::lock_guard<std::mutex> lock(Lock);
 		if (Quit || OnCard.count(job.key) || Failed.count(job.key) || Queued.count(job.key)) return;
@@ -544,11 +578,12 @@ static void BuilderMain(int core)
 		BuildRoom.notify_one();
 
 		VitaPcm pcm;
-		bool good = Decoder && Decoder(job.compressed.data(), (int)job.compressed.size(), pcm);
+		const bool allowed = VitaSndCache_CanAppend();
+		bool good = allowed && Decoder && Decoder(job.compressed.data(), (int)job.compressed.size(), pcm);
 		job.compressed.clear();
 		job.compressed.shrink_to_fit();
 		Entry entry;
-		bool ok = AppendRecord(job.key, good ? &pcm : nullptr, entry, false);
+		bool ok = allowed && AppendRecord(job.key, good ? &pcm : nullptr, entry, false);
 
 		bool sync = false;
 		{
@@ -559,9 +594,10 @@ static void BuilderMain(int core)
 				if (good) { OnCard[job.key] = entry; BuildWritten++; }
 				else { Failed.insert(job.key); BuildFailed++; }
 			}
-			if (++BuildSinceSync >= 32) { BuildSinceSync = 0; sync = true; }
+			else ++BuildFailed; // every queued job must reach a terminal state
+			if (ok && ++BuildSinceSync >= 32) { BuildSinceSync = 0; sync = true; }
 		}
-		if (sync) sceIoSync("ux0:", 0);
+		if (sync) Vita_SyncCard();
 	}
 }
 
@@ -578,7 +614,7 @@ void VitaSndCache_BuildBegin()
 
 bool VitaSndCache_BuildAdd(uint64_t key, std::vector<uint8_t> &&compressed)
 {
-	if (Builders.empty()) return false;
+	if (Builders.empty() || !VitaSndCache_CanAppend()) return false;
 	{
 		std::unique_lock<std::mutex> lock(Lock);
 		if (OnCard.count(key) || Failed.count(key) || Queued.count(key)) return false;
@@ -610,7 +646,7 @@ void VitaSndCache_BuildEnd()
 	BuildWake.notify_all();
 	for (auto &t : Builders) t.join();
 	Builders.clear();
-	sceIoSync("ux0:", 0);
+	Vita_SyncCard();
 }
 
 bool VitaSndCache_PeekStats(int &sounds, long long &bytes)
@@ -631,7 +667,7 @@ bool VitaSndCache_PeekStats(int &sounds, long long &bytes)
 
 bool VitaSndCache_DeleteAll()
 {
-	if (Started) return false;
+	if (Started || !Vita_CanWrite()) return false;
 	scan.Stop();
 	bool ok = sceIoRemove(PackFile) >= 0;
 	scan.reusable = false;

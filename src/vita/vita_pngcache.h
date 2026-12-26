@@ -3,6 +3,10 @@
 // the first IDAT header are cached. The engine still parses palettes and offsets
 // for this game, and pixel decoding always opens the original resource.
 #include <cstdio>
+#ifdef __vita__
+#include "vita_guard.h"
+#include <cerrno>
+#endif
 #include <cstring>
 #include <cstdint>
 #include <vector>
@@ -74,7 +78,13 @@ public:
 	void Load(const char *path)
 	{
 		FILE *f=fopen(path,"rb");
-		if (!f) return;
+		if (!f)
+		{
+#ifdef __vita__
+			if (errno != ENOENT) Vita_CardError();
+#endif
+			return;
+		}
 		Header h;
 		if (fread(&h,sizeof h,1,f)==1 && h.magic==Magic && h.length && h.length<=Limit)
 		{
@@ -85,6 +95,9 @@ public:
 				offsets.clear();
 			}
 		}
+#ifdef __vita__
+		if (ferror(f)) Vita_CardError();
+#endif
 		fclose(f);
 	}
 	const unsigned char *Find(unsigned crc, unsigned size, unsigned &length)
@@ -116,6 +129,11 @@ public:
 	bool Save(const char *path, const char *temp)
 	{
 		if (!added) return true;
+#ifdef __vita__
+		(void)temp;
+		Header h={Magic,unsigned(bytes.size()),uint32_t(crc32(0,bytes.data(),bytes.size()))};
+		return Vita_CommitFile(path,&h,sizeof h,bytes.data(),bytes.size());
+#else
 		FILE *f=fopen(temp,"wb");
 		if (!f) return false;
 		Header h={Magic,unsigned(bytes.size()),uint32_t(crc32(0,bytes.data(),bytes.size()))};
@@ -126,5 +144,6 @@ public:
 		if (!remove(path) && !rename(temp,path)) return true;
 		remove(temp);
 		return false;
+#endif
 	}
 };

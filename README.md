@@ -1,4 +1,4 @@
-# LZDoom for PS Vita — v0.3.1
+# LZDoom for PS Vita — v0.3.2
 
 A port of [LZDoom](https://github.com/drfrag666/gzdoom) 3.88b to the PlayStation Vita,
 using SDL2 with the vitaGL backend. LZDoom's original readme is
@@ -148,6 +148,20 @@ are updated. Use *Options > Customize Controls* for mod-specific actions.
 then turns the view, together with the right stick. It is off by default.
 Stick sensitivity is under *Options > Joystick options*.
 
+## Standby and storage
+
+The port requests that the Vita stay awake while starting a game, loading
+a level or building the sound cache. Manual standby remains available.
+On a suspend notification the port stops issuing new background cache
+requests. On resume it checks the display and the cache directory.
+An operation already in progress may still finish.
+
+A storage error stops cache and settings writes for the session. If you see
+a storage warning, stop playing and check the card before starting another
+session. The port keeps the previous `lzdoom.ini` and `launcher.cfg` as
+`.bak` files and uses a temporary file when saving. This does not protect
+against card failure or guarantee recovery after a forced shutdown.
+
 ## Playing smoothly
 
 The Vita's CPU is the limit, especially with Brutal Doom and other big mods.
@@ -177,7 +191,7 @@ These are in *Options > PS Vita Options* in the game:
 | Trim transparent sprite corners | On | Skip fully transparent corners of large translucent sprites in one triangle strip with nearest or bilinear filtering. Disable to compare GPU time. |
 | Preload map effects and sounds | On | Start with actors present on the map and explicitly precached classes. Follow static class and sound arguments in state actions, drops, inherited states and random sound groups across loaded mods. Runtime-generated names use normal loading. |
 | Preload level textures | On | Uploads a level's textures while it loads, so they don't stutter in later. |
-| Cache decoded sounds | On | Decodes compressed sounds in the background and keeps them in `cache/sounds.pak`, so the first explosion doesn't stall. |
+| Cache decoded sounds | On | Allows new writes to `cache/sounds.pak`, including manual cache builds. Existing cached sounds can still play when this is off. |
 | Load sprites in background | On | Reads a sprite seen for the first time on another CPU core. The sprite can appear a frame or two late instead of stopping the game. |
 | Load sounds in background | On | Reads a sound from `cache/sounds.pak` on another CPU core the first time it plays. The sound can start a few frames late. |
 | Rippling liquids | Off | The warped-texture effect. Costly on the Vita's CPU. |
@@ -208,7 +222,7 @@ still come from the original game files. The first launch builds the index.
 The sound cache controls do not remove the PNG index.
 
 After returning to the launcher, read `ux0:data/lzdoom/lzdoom-prev.log`.
-Compare `Loading to first frame`, `load Texman.Init`, `Scripts (ms)`,
+Compare `Loading to first frame`, `Scripts (ms)`,
 `PNG index` and `Sound index` for the same game and mods across two launches.
 
 The 2D title and its menu target 60 Hz while page timers keep the normal

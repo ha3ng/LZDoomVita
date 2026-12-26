@@ -36,6 +36,9 @@
 #include "templates.h"
 #include "d_main.h"
 #include "g_level.h"
+#ifdef __vita__
+#include "vita/vita_guard.h"
+#endif
 #include "g_game.h"
 #include "s_sound.h"
 #include "d_event.h"
@@ -979,6 +982,9 @@ extern gamestate_t 	wipegamestate;
  
 void G_DoLoadLevel (int position, bool autosave, bool newGame)
 { 
+#ifdef __vita__
+	VitaLoadScope loadingMap;
+#endif
 	static int lastposition = 0;
 	gamestate_t oldgs = gamestate;
 	int i;

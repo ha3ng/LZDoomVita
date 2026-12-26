@@ -14,6 +14,7 @@
 */
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -26,6 +27,7 @@
 #include <array>
 #include <map>
 #include <thread>
+#include <system_error>
 #include <atomic>
 #include <mutex>
 
@@ -36,6 +38,7 @@
 #include <psp2/kernel/processmgr.h>
 
 #include "vita_system.h"
+#include "vita/vita_guard.h"
 #include "vita_launcher.h"
 #include "vita_soundcache.h"
 
@@ -624,7 +627,12 @@ static void DrawLauncher(const Launcher &L)
 
 	DrawText(16, 10, "LZDoom", 2.5f, COL_TITLE);
 	DrawText(16 + TextWidth("LZDoom", 2.5f) + 14, 22, "for PS Vita", 1.5f, COL_DIM);
-	if (!L.lastError.empty())
+	if (!Vita_CardOK())
+	{
+		DrawText(330, 10, "Storage error", 1.0f, COL_TITLE);
+		DrawText(330, 32, "Cache and settings writes stopped", 1.0f, COL_CHOSEN);
+	}
+	else if (!L.lastError.empty())
 	{
 		// The previous run stopped with a fatal error: say so where it is seen.
 		int ex = 330, ew = SET_X - 12 - ex;
@@ -852,7 +860,7 @@ static void DrawLoading(const Launcher &L)
 static void LoadSelection(Launcher &L)
 {
 	FILE *f = fopen(VITA_LAUNCHER_CFG, "r");
-	if (!f) return;
+	if (!f) { if (errno != ENOENT) Vita_CardError(); return; }
 	char line[1024];
 	while (fgets(line, sizeof line, f))
 	{
@@ -874,18 +882,17 @@ static void LoadSelection(Launcher &L)
 				if (L.mods[i].path == line + 4 && L.ModOrder((int)i) == 0) L.chosenMods.push_back((int)i);
 		}
 	}
+	if (ferror(f)) Vita_CardError();
 	fclose(f);
 }
 
 static void SaveSelection(const Launcher &L)
 {
-	FILE *f = fopen(VITA_LAUNCHER_CFG, "w");
-	if (!f) return;
-	if (!L.extraArgs.empty()) fprintf(f, "args=%s\n", L.extraArgs.c_str());
-	if (L.chosenIwad >= 0) fprintf(f, "iwad=%s\n", L.iwads[L.chosenIwad].path.c_str());
-	for (int i : L.chosenMods) fprintf(f, "mod=%s\n", L.mods[i].path.c_str());
-	fclose(f);
-	Vita_SyncCard();
+	std::string data;
+	if (!L.extraArgs.empty()) data += "args=" + L.extraArgs + "\n";
+	if (L.chosenIwad >= 0) data += "iwad=" + L.iwads[L.chosenIwad].path + "\n";
+	for (int i : L.chosenMods) data += "mod=" + L.mods[i].path + "\n";
+	Vita_CommitFile(VITA_LAUNCHER_CFG, data.data(), data.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,24 +1074,47 @@ static const int NumLoadStages = sizeof(LoadStages) / sizeof(LoadStages[0]);
 static const char LoadProfileFile[] = VITA_DATA_DIR "cache/loadtimes.txt";
 
 static DisplayBuffer LoadingBuffer, LoadingBack;
-static std::mutex LoadingDisplayLock;
+// Never wait for a display interrupt while holding a lock. Check both the
+// active and queued frame before drawing into or freeing a launcher buffer.
+static bool DisplayReleased(const DisplayBuffer &b)
+{
+	if (b.uid < 0) return true;
+	if (Vita_Paused()) return false;
+	SceDisplayFrameBuf current = {}, next = {};
+	current.size = next.size = sizeof current;
+	return sceDisplayGetFrameBuf(&current, SCE_DISPLAY_SETBUF_IMMEDIATE) >= 0 &&
+		sceDisplayGetFrameBuf(&next, SCE_DISPLAY_SETBUF_NEXTFRAME) >= 0 &&
+		current.base != b.base && next.base != b.base;
+}
+// Use the frame counter instead of an unbounded wait, including the
+// launcher frame where RUN is pressed. Do not recycle a pending buffer.
+static bool PresentLauncher(const DisplayBuffer &b)
+{
+	if (Vita_Paused() || !ShowBuffer(b)) return false;
+	const int start = sceDisplayGetVcount();
+	for (int i = 0; i < 35 && !Vita_Paused(); ++i)
+	{
+		sceKernelDelayThread(1000);
+		if (sceDisplayGetVcount() != start) return true;
+	}
+	return false;
+}
+static std::atomic<bool> HandOff(false);
 
 // Both buffers already contain the static loading screen. Never clear the
-// progress strip on the buffer being scanned out. Caller holds LoadingDisplayLock.
+// progress strip on the buffer being scanned out. Only the progress thread presents frames.
 static void PresentProgress(float fraction, const char *label)
 {
-	if (!LoadingBack.base) return;
+	if (!LoadingBack.base || !DisplayReleased(LoadingBack)) return;
 	fb = LoadingBack.base;
 	DrawLoadingProgress(fraction, label);
-	if (ShowBuffer(LoadingBack))
-	{
-		sceDisplayWaitVblankStart();
+	if (!HandOff && !Vita_Paused() && ShowBuffer(LoadingBack))
 		std::swap(LoadingBuffer, LoadingBack);
-	}
 }
 
 static void ReleaseLoadingBack()
 {
+	if (!DisplayReleased(LoadingBack)) return;
 	if (LoadingBack.uid >= 0) sceKernelFreeMemBlock(LoadingBack.uid);
 	LoadingBack = DisplayBuffer();
 }
@@ -1134,6 +1164,7 @@ static void LoadProfile()
 	FILE *f = fopen(LoadProfileFile, "r");
 	if (!f)
 	{
+		if (errno != ENOENT) Vita_CardError();
 		EndBarAtGraphicsStart();
 		return;
 	}
@@ -1161,6 +1192,7 @@ static void LoadProfile()
 		ExpectedTotalUS = total * 1000.0f;
 		break;
 	}
+	if (ferror(f)) Vita_CardError();
 	fclose(f);
 	EndBarAtGraphicsStart();
 }
@@ -1170,13 +1202,7 @@ static void SaveProfile()
 	SceUInt64 total = NowUS() - LoadingStart;
 	if (total == 0) return;
 	Vita_Log("Loading to first frame: %.2f s", total/1e6);
-	SceUInt64 end = LoadingStart+total;
-	for (int i=NumLoadStages-1; i>=0; --i)
-	{
-		if (!StageStartUS[i]) continue;
-		Vita_Log("load %s %.1f ms", LoadStages[i].prefix ? LoadStages[i].prefix : "launcher", (end-StageStartUS[i])/1000.);
-		end = StageStartUS[i];
-	}
+	if (!Vita_CanWrite()) return;
 	std::vector<std::string> keep;
 	if (FILE *f = fopen(LoadProfileFile, "r"))
 	{
@@ -1186,18 +1212,23 @@ static void SaveProfile()
 			unsigned long long key;
 			if (sscanf(line, "%llx", &key) == 1 && key != LoadingKey) keep.push_back(line);
 		}
+		if (ferror(f)) Vita_CardError();
 		fclose(f);
 	}
+	else if (errno != ENOENT) Vita_CardError();
 	if (keep.size() > 50) keep.erase(keep.begin(), keep.begin() + (keep.size() - 50));
-	FILE *f = fopen(LoadProfileFile, "w");
-	if (!f) return;
-	for (auto &l : keep) fputs(l.c_str(), f);
-	fprintf(f, "%016llx %ld", (unsigned long long)LoadingKey, (long)(total / 1000));
+	std::string data;
+	for (auto &l : keep) data += l;
+	char field[64];
+	snprintf(field, sizeof field, "%016llx %ld", (unsigned long long)LoadingKey, (long)(total / 1000));
+	data += field;
 	for (int i = 0; i < NumLoadStages; i++)
-		fprintf(f, " %ld", StageStartUS[i] ? (long)((StageStartUS[i] - LoadingStart) / 1000) : -1L);
-	fputc('\n', f);
-	fclose(f);
-	Vita_SyncCard();
+	{
+		snprintf(field, sizeof field, " %ld", StageStartUS[i] ? (long)((StageStartUS[i] - LoadingStart) / 1000) : -1L);
+		data += field;
+	}
+	data += '\n';
+	Vita_CommitFile(LoadProfileFile, data.data(), data.size());
 }
 
 // Fraction done: where the current stage starts in the expected timeline,
@@ -1219,7 +1250,7 @@ static float LoadingFraction(int k)
 static void LoadingThreadMain()
 {
 	float shown = 0;
-	while (LoadingRunning.load())
+	while (LoadingRunning.load() && !HandOff)
 	{
 		float f;
 		char label[64];
@@ -1237,12 +1268,8 @@ static void LoadingThreadMain()
 		}
 		if (f < shown) f = shown;	// never move backwards
 		shown = f;
-		{
-			std::lock_guard<std::mutex> lock(LoadingDisplayLock);
-			if (!LoadingBack.base || !LoadingRunning.load()) break;
-			PresentProgress(f, label);
-		}
-		sceKernelDelayThread(100 * 1000);
+		if (!HandOff && LoadingRunning.load() && !Vita_Paused()) PresentProgress(f, label);
+		for (int i = 0; i < 10 && !HandOff; ++i) sceKernelDelayThread(10000);
 	}
 	LoadingThreadDone = true;
 }
@@ -1262,6 +1289,7 @@ void Vita_LoadingSetProgress(float fraction, const char *label)
 static void StartLoadingProgress(uint64_t key, bool build)
 {
 	InitShare = build ? 0.25f : 1.f;
+	Vita_SetStartup(true);
 	LoadingKey = key;
 	LoadingStart = NowUS();
 	memset(StageStartUS, 0, sizeof(StageStartUS));
@@ -1270,7 +1298,8 @@ static void StartLoadingProgress(uint64_t key, bool build)
 	LoadProfile();
 	LoadingRunning = true;
 	LoadingThreadDone = false;
-	std::thread(LoadingThreadMain).detach();
+	try { std::thread(LoadingThreadMain).detach(); }
+	catch (const std::system_error &) { LoadingThreadDone = true; }
 }
 
 void Vita_LoadingNotify(const char *text)
@@ -1286,12 +1315,10 @@ void Vita_LoadingNotify(const char *text)
 			LoadingStage = i;
 			if (i == NumLoadStages - 1)
 			{
-				// Graphics start next and take over the screen: show the
-				// full bar now rather than at the thread's next redraw.
-				std::lock_guard<std::mutex> lock(LoadingDisplayLock);
-				PresentProgress(1, LoadStages[i].label);
-				// No launcher flips after this point. Return spare VRAM before vitaGL starts.
-				ReleaseLoadingBack();
+				HandOff = true;
+				// A stalled display must not hold up renderer initialization.
+				for (int n = 0; n < 40 && !LoadingThreadDone; ++n) sceKernelDelayThread(1000);
+				if (LoadingThreadDone) ReleaseLoadingBack();
 			}
 			return;
 		}
@@ -1300,17 +1327,24 @@ void Vita_LoadingNotify(const char *text)
 
 void Vita_LoadingDone()
 {
-	if (!LoadingRunning.load()) return;
-	LoadingRunning = false;
-	while (!LoadingThreadDone.load()) sceKernelDelayThread(5 * 1000);
+	static bool pending = true;
+	if (!pending) return;
+	Vita_SetStartup(false);
+	HandOff = true;
+	if (LoadingRunning.exchange(false) && Vita_CanWrite())
+	{
+		SaveProfile();
+		if (fflush(stdout)) Vita_CardError();
+	}
+	// Defer reclamation to a later swap if the launcher frame is still in use.
+	if (!LoadingThreadDone || Vita_Paused()) return;
 	ReleaseLoadingBack();
-	SaveProfile();
-	// vitaGL has put its first frame on screen; the launcher's buffer can go.
-	if (LoadingBuffer.uid >= 0)
+	if (LoadingBuffer.uid >= 0 && DisplayReleased(LoadingBuffer))
 	{
 		sceKernelFreeMemBlock(LoadingBuffer.uid);
 		LoadingBuffer = DisplayBuffer();
 	}
+	pending = LoadingBuffer.uid >= 0 || LoadingBack.uid >= 0;
 }
 
 bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastError, const std::string &message)
@@ -1353,6 +1387,9 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 			panel.maxDispY=1087;
 		}
 		int back = 0;
+		bool verifyDisplay = false;
+		int displayRetries = 0;
+		unsigned displayGeneration = Vita_ResumeGeneration();
 		unsigned int prevButtons = ~0u;	// ignore buttons held while the app starts
 		unsigned int repeatButton = 0;
 		int repeatTimer = 0;
@@ -1364,6 +1401,26 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 
 		while (!run && !quit)
 		{
+			if (Vita_Paused()) { sceKernelDelayThread(50000); continue; }
+			if (displayGeneration != Vita_ResumeGeneration())
+			{
+				displayGeneration = Vita_ResumeGeneration();
+				verifyDisplay = true;
+				displayRetries = 0;
+			}
+			if (verifyDisplay && !DisplayReleased(bufs[back]))
+			{
+				if (DisplayReleased(bufs[back ^ 1])) back ^= 1;
+				else
+				{
+					// If neither buffer can safely be drawn into after a resume,
+					// leave the launcher without touching the display or card.
+					if (++displayRetries >= 200) return false;
+					sceKernelDelayThread(10000);
+					continue;
+				}
+			}
+			displayRetries = 0;
 			// --- buttons ---
 			SceCtrlData pad = {};
 			sceCtrlPeekBufferPositive(0, &pad, 1);
@@ -1510,8 +1567,9 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 			else if (L.settings) DrawSettings(L);
 			else if (L.editing) DrawKeyboard(L);
 			else DrawLauncher(L);
-			ShowBuffer(bufs[back]);
-			sceDisplayWaitVblankStart();
+			if (run) Vita_SetStartup(true);
+			verifyDisplay = !PresentLauncher(bufs[back]);
+			if (verifyDisplay) sceKernelDelayThread(10000);
 			back ^= 1;
 		}
 
@@ -1519,10 +1577,10 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 		{
 			SaveSelection(L);	// keep settings changed before quitting
 			// Leave the screen black while the app shuts down.
+			if (!DisplayReleased(bufs[back])) return false;
 			fb = bufs[back].base;
 			FillRect(0, 0, SCR_W, SCR_H, RGB(0, 0, 0));
-			ShowBuffer(bufs[back]);
-			sceDisplayWaitVblankStart();
+			PresentLauncher(bufs[back]);
 			return false;
 		}
 
@@ -1530,8 +1588,12 @@ bool Vita_RunLauncher(std::vector<std::string> &args, const std::string &lastErr
 		// same background once on the hidden buffer, then update only the strip.
 		LoadingBuffer = bufs[back ^ 1];
 		LoadingBack = bufs[back];
-		fb = LoadingBack.base;
-		DrawLoading(L);
+		if (DisplayReleased(LoadingBack))
+		{
+			fb = LoadingBack.base;
+			DrawLoading(L);
+		}
+		else HandOff = true; // keep the static screen until vitaGL takes over
 		SaveSelection(L);
 	}
 

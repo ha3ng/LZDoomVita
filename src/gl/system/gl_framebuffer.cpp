@@ -234,7 +234,7 @@ void OpenGLFrameBuffer::Swap()
 	SwapBuffers();
 #ifdef __vita__
 	if (vita_swaps < 3) VITA_TRACE("gl: swap %d done", vita_swaps);
-	if (vita_swaps == 0) Vita_LoadingDone();	// the engine's first frame is on screen
+	Vita_LoadingDone();	// retry deferred launcher buffer release after a resume
 	vita_swaps++;
 #endif
 #ifndef __vita__

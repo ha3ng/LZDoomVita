@@ -18,6 +18,7 @@
 */
 
 #pragma once
+#include <atomic>
 
 #include <stdint.h>
 #include <vector>
@@ -72,7 +73,8 @@ bool VitaSndCache_PeekStats(int &sounds, long long &bytes);
 bool VitaSndCache_DeleteAll();
 
 // Whether background prefetching runs at all (vita_soundprefetch cvar).
-extern bool VitaSndPrefetchEnabled;
+extern std::atomic<bool> VitaSndPrefetchEnabled;
+bool VitaSndCache_CanAppend();
 
 // True for data worth caching: formats that are slow to decode.
 bool VitaSndCache_IsCompressed(const uint8_t *data, int length);

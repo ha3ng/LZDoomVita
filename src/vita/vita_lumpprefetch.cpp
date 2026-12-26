@@ -32,6 +32,7 @@
 #include "m_png.h"
 #include "m_swap.h"
 #include "vita/vita_system.h"
+#include "vita/vita_guard.h"
 
 extern unsigned long long VitaTrimUS;
 CVAR(Bool, vita_asyncsprites, true, CVAR_ARCHIVE|CVAR_GLOBALCONFIG)
@@ -141,18 +142,20 @@ SceUID OpenFile(const std::string &path)
 	auto it = Files.find(path);
 	if (it != Files.end()) return it->second;
 	SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+	if (fd < 0) Vita_CardError();
 	Files[path] = fd;	// a failure is remembered too
 	return fd;
 }
 
 bool ReadAt(SceUID fd, int pos, void *buf, int len)
 {
-	if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos) return false;
+	if (!Vita_CanWrite()) return false;
+	if (sceIoLseek(fd, pos, SCE_SEEK_SET) != pos) { Vita_CardError(); return false; }
 	char *p = (char *)buf;
 	while (len > 0)
 	{
 		int got = sceIoRead(fd, p, len);
-		if (got <= 0) return false;
+		if (got <= 0) { Vita_CardError(); return false; }
 		p += got;
 		len -= got;
 	}
@@ -213,7 +216,15 @@ void WorkerMain()
 			Jobs.pop_front();
 		}
 		int dataPos = 0;
-		char *data = Load(job, dataPos);
+		static unsigned generation = 0;
+		const unsigned current = Vita_ResumeGeneration();
+		if (generation != current)
+		{
+			for (auto &f : Files) if (f.second >= 0) sceIoClose(f.second);
+			Files.clear();
+			generation = current;
+		}
+		char *data = Vita_CanWrite() ? Load(job, dataPos) : nullptr;
 		// Do not let decoded rows accumulate while the main thread loads a map.
 		SpriteRows rows = DecodeSprite(data, job.size);
 		std::lock_guard<std::mutex> lock(Lock);

@@ -26,9 +26,8 @@ and caches when storage operations fail.
 
 ## Known issues
 
-- Standby and resume still need testing on PS Vita hardware. Writes
-  already in progress can finish after a suspend notification. Backups
-  cannot guarantee recovery after a forced shutdown or card failure.
+- Writes already in progress can finish after a suspend notification.
+  Backups cannot guarantee recovery after a forced shutdown or card failure.
 - If a storage warning appears, settings changes may be lost. Check the
   card before starting another session.
 
